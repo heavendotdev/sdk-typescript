@@ -1,0 +1,38 @@
+{
+  "name": "@heavendotdev/sdk",
+  "version": "0.1.0",
+  "description": "A TypeScript client for Heaven's /v1 HTTPS API: Computers, operations and exec.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.3"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.ts",
+    "example": "node examples/run-against-fixtures.ts",
+    "prepack": "npm run build",
+    "check": "npm run typecheck && npm test && npm run build && npm run example"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "5.9.3"
+  },
+  "homepage": "https://heaven.dev/docs/http-api",
+  "publishConfig": {
+    "access": "public"
+  }
+}
