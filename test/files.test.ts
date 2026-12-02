@@ -202,8 +202,14 @@ describe("files", () => {
   test("a stream cut short leaves the file unchanged, and is never sent again", async () => {
     files.set("/srv/old", Buffer.from("old"));
     script = ["cut_upload"];
-    const big = Array.from({ length: 40 }, () => BINARY);
-    const e = await rejects(heaven.files.upload("my-site", "/srv/old", streamOf(...big)), HeavenError);
+    // Far more than a machine buffers between the client and the server
+    // (a loopback connection takes a few MiB, more on a busy machine), so
+    // the cut always comes before the stream's end. Made as it is read.
+    let left = 1024; // 75 MiB
+    const big = new ReadableStream<Uint8Array>({
+      pull: (c) => (left-- > 0 ? c.enqueue(BINARY.slice()) : c.close()),
+    });
+    const e = await rejects(heaven.files.upload("my-site", "/srv/old", big), HeavenError);
     assert.equal(e.kind, "unavailable");
     assert.match(e.message, /cut short after \d+ bytes, so the file is unchanged/);
     assert.deepEqual(files.get("/srv/old"), Buffer.from("old"));

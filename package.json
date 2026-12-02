@@ -31,7 +31,11 @@
     "@types/node": "26.6.6",
     "typescript": "5.9.3"
   },
-  "homepage": "https://heaven.dev/docs/http-api",
+  "homepage": "https://heaven.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/heavendotdev/sdk-typescript.git"
+  },
   "publishConfig": {
     "access": "public"
   }
