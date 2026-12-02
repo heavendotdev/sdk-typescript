@@ -1,5 +1,11 @@
 # Heaven TypeScript SDK
 
+[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
+Computer with root access, in pools that share CPU, memory and storage. Start
+with [getting started](https://heaven.dev/docs/getting-started) and the
+[SDK guide](https://heaven.dev/docs/sdks#typescript); [pricing](https://heaven.dev/pricing)
+has the prices.
+
 A small client for Heaven's `/v1` HTTPS API ([HTTP API guide](https://heaven.dev/docs/http-api)):
 list, read, create, delete, start, stop and restart Computers, follow
 operations, run a bounded command in a Computer, and move files in and out
