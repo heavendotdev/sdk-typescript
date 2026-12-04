@@ -65,7 +65,7 @@ export class HeavenError extends Error {
   readonly url: string | undefined;
   /** The command the message suggests, for a program that offers its own control for it. */
   readonly action: ErrorAction | undefined;
-  /** Seconds to wait before sending again, for `rate_limited` and `busy`. */
+  /** Seconds to wait before sending again, for `rate_limited`, `busy` and an `over_capacity` for a server with no room. */
   readonly retryAfter: number | undefined;
   /** The error object exactly as Heaven sent it, when it sent one. */
   readonly error: ServerError | undefined;

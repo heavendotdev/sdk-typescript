@@ -1,6 +1,6 @@
 {
   "name": "@heavendotdev/sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A TypeScript client for Heaven's /v1 HTTPS API: Computers, operations and exec.",
   "license": "Apache-2.0",
   "type": "module",

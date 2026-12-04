@@ -72,7 +72,8 @@ Every refusal is a `HeavenError` carrying Heaven's error as it was sent:
 `status`, `requestId`, `operationId`, `url` (the page that fixes it, such
 as Stripe's for `payment_required`), `action` (`{command, line}`, the
 command the message suggests) and `retryAfter` (seconds, for
-`rate_limited` and `busy`). [The kinds](https://heaven.dev/docs/reference/errors)
+`rate_limited`, `busy` and an `over_capacity` for a server with no room).
+[The kinds](https://heaven.dev/docs/reference/errors)
 are Heaven's, and two come from the client when no answer could be read:
 
 - `unknown` for a change: it may have been done. Read its operation, or
