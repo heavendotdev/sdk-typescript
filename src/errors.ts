@@ -18,7 +18,6 @@ export type ErrorKind =
   | "not_found"
   | "conflict"
   | "over_capacity"
-  | "access_list_full"
   | "payment_required"
   | "rate_limited"
   | "busy"

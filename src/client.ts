@@ -21,7 +21,7 @@ import type {
 // The typed methods cover Computers, operations and exec; `command` runs
 // any other command by its catalog name, routed as the catalog says.
 
-export const VERSION = "0.1.2";
+export const VERSION = "0.2.0";
 
 /** A command's fields: strings, numbers, switches, lists and objects, as docs/COMMAND_REFERENCE.md names them. */
 export type Fields = Record<string, unknown>;
