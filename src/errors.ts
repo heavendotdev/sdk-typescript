@@ -22,6 +22,12 @@ export type ErrorKind =
   | "rate_limited"
   | "busy"
   | "unknown"
+  | "unauthorized"
+  | "forbidden"
+  | "insufficient_credit"
+  | "method"
+  | "too_large"
+  | "sandbox_failed"
   | "unavailable";
 
 /** A command the message tells the reader to run, such as `pool start web`. */

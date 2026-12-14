@@ -1,4 +1,5 @@
 import { HeavenError, type ErrorKind, type ServerError } from "./errors.ts";
+import { Sandboxes } from "./sandboxes.ts";
 import { Files } from "./files.ts";
 import { ExecStream, STREAM_TIMEOUT_MS } from "./stream.ts";
 import type {
@@ -21,13 +22,13 @@ import type {
 // The typed methods cover Computers, operations and exec; `command` runs
 // any other command by its catalog name, routed as the catalog says.
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.1";
 
 /** A command's fields: strings, numbers, switches, lists and objects, as docs/COMMAND_REFERENCE.md names them. */
 export type Fields = Record<string, unknown>;
 
 export interface HeavenOptions {
-  /** An API key (`heaven1…`) or signed token (`heaven0…`). Defaults to `HEAVEN_API_KEY`. */
+  /** A project key, API key or signed token (`heaven0…`). Defaults to `HEAVEN_API_KEY`. */
   apiKey?: string;
   /**
    * Heaven's address. Defaults to `https://` + `HEAVEN_DOMAIN`, else
@@ -35,7 +36,7 @@ export interface HeavenOptions {
    * stand-in): the key is never sent in the clear over a network.
    */
   baseUrl?: string;
-  /** How long one request may take, in milliseconds, before any wait it asks for. Default 60 000: Heaven answers within 30 seconds. */
+  /** How long one request may take, in milliseconds, before any wait it asks for. Defaults to 90,000 for sandbox files and 60,000 for other requests. */
   timeoutMs?: number;
   /**
    * How many times a request whose connection failed before any answer is
@@ -168,12 +169,14 @@ const RESEND_AFTER_MS = 1000;
 
 export class Heaven {
   readonly baseUrl: string;
+  readonly sandboxes: Sandboxes;
   readonly computers: Computers;
   readonly operations: Operations;
   /** Files in a Computer: upload and download. */
   readonly files: Files;
   readonly #apiKey: string | undefined;
   readonly #timeoutMs: number;
+  readonly #sandboxFileTimeoutMs: number;
   readonly #retries: number;
   readonly #fetch: typeof fetch;
   readonly #userAgent: string;
@@ -186,9 +189,11 @@ export class Heaven {
     this.baseUrl = (options.baseUrl ?? `https://${env.HEAVEN_DOMAIN || "heaven.dev"}`).replace(/\/+$/, "");
     this.#origin = checkedOrigin(this.baseUrl);
     this.#timeoutMs = options.timeoutMs ?? 60_000;
+    this.#sandboxFileTimeoutMs = options.timeoutMs ?? 90_000;
     this.#retries = options.retries ?? 1;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#userAgent = options.userAgent ?? `heaven-typescript/${VERSION}`;
+    this.sandboxes = new Sandboxes(this);
     this.computers = new Computers(this);
     this.operations = new Operations(this);
     this.files = new Files(this, this.#retries, this.#timeoutMs);
@@ -214,7 +219,8 @@ export class Heaven {
     // as the first was: both may be sent again when no answer came.
     const resendable = spec.method === "GET" || spec.requestId !== undefined;
     for (let attempt = 0; ; attempt++) {
-      const timeout = AbortSignal.timeout(this.#timeoutMs + Math.min(spec.waitMs ?? 0, MAX_WAIT_MS));
+      const timeoutMs = spec.path === "/v1/sandbox/file" ? this.#sandboxFileTimeoutMs : this.#timeoutMs;
+      const timeout = AbortSignal.timeout(timeoutMs + Math.min(spec.waitMs ?? 0, MAX_WAIT_MS));
       const signal = spec.signal ? AbortSignal.any([spec.signal, timeout]) : timeout;
       let response: Response;
       try {
@@ -536,10 +542,18 @@ export function newRequestId(): string {
 async function answer<T>(response: Response, spec: RequestSpec): Promise<Answer<T>> {
   const headerId = response.headers.get("Heaven-Request-Id") ?? undefined;
   const exit = response.headers.get("Heaven-Exit-Status");
+  if (spec.path === "/v1/sandbox/file" && spec.method === "GET" && response.status === 200) {
+    return { data: new Uint8Array(await response.arrayBuffer()) as T, status: 200, requestId: headerId, exitStatus: undefined };
+  }
   const text = await response.text();
   let body: { version?: number; data?: T; error?: ServerError } | undefined;
   try {
-    body = JSON.parse(text);
+    const value = JSON.parse(text);
+    if ((spec.path.startsWith("/v1/sandbox/") || spec.path === "/v1/project/") && value && typeof value === "object") {
+      if (response.ok) body = { version: 1, data: value };
+      else if (typeof value.error === "string") body = { error: { kind: value.code, message: value.error } };
+      else body = value;
+    } else body = value;
   } catch {
     body = undefined;
   }
@@ -622,7 +636,7 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function fromBase64(text: string): Uint8Array {
+export function fromBase64(text: string): Uint8Array {
   const binary = atob(text);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);

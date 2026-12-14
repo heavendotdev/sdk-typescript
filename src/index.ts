@@ -21,3 +21,4 @@ export { HeavenError, isHeavenError, type ErrorAction, type ErrorKind, type Serv
 export { ExecStream, ExecStreamError, STREAM_TIMEOUT_MS, type OutputChunk, type OutputSink } from "./stream.ts";
 export { Files, DownloadCutError, type UploadOptions, type UploadResult, type UploadSource } from "./files.ts";
 export type * from "./types.ts";
+export * from "./sandboxes.ts";
