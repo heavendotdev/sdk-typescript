@@ -36,9 +36,9 @@ await api.withSandbox({ seconds: 60 }, async (box) => {
 
 Await a single operation or use `Promise.all` for concurrency. For detached work save the ticket from `await api.create({ wait: false })` and reconnect with `await api.ticket(ticket)`. Use `timeoutMs` or an `AbortSignal` to stop waiting. A `SandboxTimeout` exposes the last snapshot as `handle`.
 
-Check the current project and allowed actions with `await api.project()`. For a suspended sandbox, `await box.storage()` shows expiration and charges. Review the maximum charge from `await box.quote(3600)` before applying its quote ID with `await box.extend(quoteId)`.
+Check the current project and allowed actions with `await api.project()`. For a suspended sandbox, `await box.storage()` returns the storage record. Paused and stopped sandboxes have free storage with no expiration. We’ll email you at least 30 days before introducing storage charges or retention limits.
 
-`storage.maximum` is the maximum charge in US microdollars. The first 24 hours are free. For paid storage, the quote gives the rate per GiB for 30 days in `storage.micros_per_gib_30_days` or per GiB for one second in `storage.micros_per_gib_second`. Only one rate is positive.
+`storage.free_until` and `storage.expires_at` are both zero for a current save. Older receipts keep their original dates and show the settled charge in US microdollars in `storage.charged`.
 
 ### Resume an interrupted wait
 
