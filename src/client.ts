@@ -22,7 +22,7 @@ import type {
 // The typed methods cover Computers, operations and exec; `command` runs
 // any other command by its catalog name, routed as the catalog says.
 
-export const VERSION = "0.3.2";
+export const VERSION = "0.4.0";
 
 /** A command's fields: strings, numbers, switches, lists and objects, as docs/COMMAND_REFERENCE.md names them. */
 export type Fields = Record<string, unknown>;
@@ -81,7 +81,7 @@ export interface Answer<T = unknown> {
 
 /** A raw request to a /v1 endpoint. */
 export interface RequestSpec extends CallOptions {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "DELETE";
   /** Such as `/v1/computer/`. */
   path: string;
   /** Query fields; a list repeats its field. */
@@ -219,7 +219,7 @@ export class Heaven {
     // as the first was: both may be sent again when no answer came.
     const resendable = spec.method === "GET" || spec.requestId !== undefined;
     for (let attempt = 0; ; attempt++) {
-      const timeoutMs = spec.path === "/v1/sandbox/file" ? this.#sandboxFileTimeoutMs : this.#timeoutMs;
+      const timeoutMs = SANDBOX_FILES.test(spec.path) ? this.#sandboxFileTimeoutMs : this.#timeoutMs;
       const timeout = AbortSignal.timeout(timeoutMs + Math.min(spec.waitMs ?? 0, MAX_WAIT_MS));
       const signal = spec.signal ? AbortSignal.any([spec.signal, timeout]) : timeout;
       let response: Response;
@@ -542,14 +542,14 @@ export function newRequestId(): string {
 async function answer<T>(response: Response, spec: RequestSpec): Promise<Answer<T>> {
   const headerId = response.headers.get("Heaven-Request-Id") ?? undefined;
   const exit = response.headers.get("Heaven-Exit-Status");
-  if (spec.path === "/v1/sandbox/file" && spec.method === "GET" && response.status === 200) {
+  if (SANDBOX_FILES.test(spec.path) && spec.method === "GET" && response.status === 200) {
     return { data: new Uint8Array(await response.arrayBuffer()) as T, status: 200, requestId: headerId, exitStatus: undefined };
   }
   const text = await response.text();
   let body: { version?: number; data?: T; error?: ServerError } | undefined;
   try {
     const value = JSON.parse(text);
-    if ((spec.path.startsWith("/v1/sandbox/") || spec.path === "/v1/project/") && value && typeof value === "object") {
+    if (bareJson(spec.path) && value && typeof value === "object") {
       if (response.ok) body = { version: 1, data: value };
       else if (typeof value.error === "string") body = { error: { kind: value.code, message: value.error } };
       else body = value;
@@ -580,6 +580,16 @@ async function answer<T>(response: Response, spec: RequestSpec): Promise<Answer<
     status: response.status,
     requestId: spec.requestId ?? headerId,
   });
+}
+
+// A sandbox's files, answered as raw bytes and given the longer timeout.
+const SANDBOX_FILES = /^\/v1\/sandboxes\/[A-Za-z0-9_-]{1,64}\/files$/;
+
+// The project and sandbox routes answer bare JSON, not the /v1 envelope.
+function bareJson(path: string): boolean {
+  return path === "/v1/snapshots" || path.startsWith("/v1/snapshots/")
+    || path === "/v1/sandboxes" || path.startsWith("/v1/sandboxes/") || path.startsWith("/v1/sandbox-tickets/")
+    || path === "/v1/project/" || path === "/v1/project/wallet";
 }
 
 // No answer arrived. A read changed nothing; a change may have been
@@ -630,7 +640,7 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-function toBase64(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);

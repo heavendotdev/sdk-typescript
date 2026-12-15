@@ -1,11 +1,42 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HeavenError, SandboxTimeout } from "../src/index.ts";
+import { HeavenError, Sandbox, SandboxFailed, SandboxTimeout } from "../src/index.ts";
 import { serve, type Reply } from "./server.ts";
 
 const running = { sandbox: "s", ticket: "t", phase: "running", pending: false };
 const queued = { ...running, phase: "queued", pending: true };
 const closed = { ...running, phase: "closed", outcome: "destroyed" };
+const stopped = { ...running, phase: "closed", outcome: "suspended", persistence: "files" };
+const suspended = { ...stopped, persistence: "memory" };
+
+test("snapshots bind the save ticket, create a new sandbox and delete the name", async (t) => {
+  const ready = { snapshots: [{ snapshot: "base", phase: "ready" }] };
+  const replies: Reply[] = [{ json: stopped }, { json: ready }, { json: ready }, { json: running },
+    { json: { snapshots: [{ snapshot: "base", phase: "deleted" }] } }];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const source = await heaven.sandboxes.connect("s");
+  assert.equal((await source.snapshot("base")).snapshot, "base");
+  assert.deepEqual(await heaven.sandboxes.snapshots(), ready.snapshots);
+  await heaven.sandboxes.create({ snapshot: "base" });
+  assert.equal((await heaven.sandboxes.deleteSnapshot("base")).phase, "deleted");
+  assert.deepEqual(seen[1]?.json, { snapshot: "base", source_ticket: "t" });
+  assert.deepEqual(seen[3]?.json, { snapshot: "base" });
+  assert.equal(seen[4]?.method, "DELETE");
+  assert.equal(seen[4]?.url.pathname, "/v1/snapshots/base");
+});
+
+test("fork pins the stopped generation and returns an independent handle", async (t) => {
+  const replies: Reply[] = [{ json: stopped }, { json: { ...running, sandbox: "copy", ticket: "u" } }];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const source = await heaven.sandboxes.connect("s");
+  const child = await source.fork({ name: "child", requestId: "op" });
+  assert.equal(child.id, "copy");
+  assert.equal(source.id, "s");
+  assert.equal(seen[1]?.url.pathname, "/v1/sandboxes/s/fork");
+  assert.deepEqual(seen[1]?.json, { name: "child", source_ticket: "t" });
+});
 
 test("project key, detached ticket, timeout, abort, cancellation and failed transition", async (t) => {
   const replies: Reply[] = [
@@ -14,16 +45,22 @@ test("project key, detached ticket, timeout, abort, cancellation and failed tran
   ];
   const { heaven, seen, close } = await serve(() => replies.shift()!, { apiKey: "project-key" });
   t.after(close);
-  const box = await heaven.sandboxes.create({ name: "demo", wait: false });
+  const box = await heaven.sandboxes.create({ name: "demo", wait: false, nested: true, template: "a".repeat(64), templateDigest: "b".repeat(64) });
   assert.equal(seen[0]?.headers.authorization, "Bearer project-key");
-  assert.deepEqual(seen[0]?.json, { name: "demo" });
+  assert.equal(seen[0]?.method, "POST");
+  assert.equal(seen[0]?.url.pathname, "/v1/sandboxes");
+  assert.deepEqual(seen[0]?.json, { name: "demo", nested: true, template: "a".repeat(64), template_digest: "b".repeat(64) });
   await assert.rejects(box.wait({ timeoutMs: 5 }), SandboxTimeout);
   await assert.rejects(box.wait({ signal: AbortSignal.abort() }), { name: "AbortError" });
   const found = await heaven.sandboxes.ticket(box.ticket);
-  await found.cancel();
-  assert.equal(seen[1]?.url.searchParams.get("ticket"), "t");
-  assert.deepEqual(seen[2]?.json, { ticket: "t", action: "cancel" });
+  await found.cancel({ requestId: "cancel-1" });
+  assert.equal(seen[1]?.url.pathname, "/v1/sandbox-tickets/t");
+  assert.equal(seen[2]?.method, "POST");
+  assert.equal(seen[2]?.url.pathname, "/v1/sandbox-tickets/t/cancel");
+  assert.deepEqual(seen[2]?.json, {});
+  assert.equal(seen[2]?.headers["idempotency-key"], "cancel-1");
   await assert.rejects(heaven.sandboxes.connect("other"), { kind: "forbidden", status: 403 });
+  assert.equal(seen[3]?.url.pathname, "/v1/sandboxes/other");
   await assert.rejects(heaven.sandboxes.create(), { kind: "sandbox_failed" });
 });
 
@@ -36,36 +73,58 @@ test("retry with the same job ID, resume by job, files, logs, private previews a
   ];
   const { heaven, seen, close } = await serve(() => replies.shift()!);
   t.after(close);
+  const path = "/a b&path=/etc?x#y";
   await assert.rejects(heaven.sandboxes.withSandbox({}, async (box) => {
     const job = await box.exec("cmd", { wait: false, requestId: "j" });
     const result = await job.wait();
     assert.equal(result.exitCode, 7);
     assert.equal(result.text, "ok\n");
     assert.deepEqual((await box.logs(job.job, 2)).output, Uint8Array.of(255));
-    assert.equal(await box.writeFile("/a b", Uint8Array.of(255)), 1);
-    assert.deepEqual(await box.readFile("/a b"), Uint8Array.of(0, 104, 105));
+    assert.equal(await box.writeFile(path, Uint8Array.of(255)), 1);
+    assert.deepEqual(await box.readFile(path), Uint8Array.of(0, 104, 105));
     const preview = await box.preview(3000);
     assert.ok(await box.withdraw(preview.name, preview.revision));
     throw new Error("callback");
   }), /callback/);
-  assert.deepEqual(seen.slice(2, 4).map((r) => r.headers["idempotency-key"]), ["j", "j"]);
+  assert.equal(seen[1]?.url.pathname, "/v1/sandbox-tickets/t");
+  for (const r of seen.slice(2, 4)) {
+    assert.equal(r.method, "POST");
+    assert.equal(r.url.pathname, "/v1/sandboxes/s/exec");
+    assert.equal(r.headers["idempotency-key"], "j");
+  }
+  assert.deepEqual(seen[2]?.json, { command: "cmd", job: "j" });
   assert.deepEqual(seen[2]?.json, seen[3]?.json);
-  assert.equal(seen[4]?.url.pathname, "/v1/sandbox/result");
+  assert.equal(seen[4]?.url.pathname, "/v1/sandboxes/s/jobs/j");
+  assert.equal(seen[5]?.url.pathname, "/v1/sandboxes/s/jobs/j/logs");
   assert.equal(seen[5]?.url.searchParams.get("offset"), "2");
+  assert.equal(seen[6]?.url.pathname, "/v1/sandboxes/s/files");
+  assert.equal(seen[6]?.headers["content-type"], "application/octet-stream");
   assert.equal(seen[6]?.body[0], 255);
-  assert.equal(seen[7]?.url.searchParams.get("path"), "/a b");
-  assert.equal(seen[8]?.json.visibility, "private");
-  assert.equal(seen.at(-1)?.url.pathname, "/v1/sandbox/delete");
+  const query = "?" + new URLSearchParams({ path });
+  assert.equal(seen[6]?.url.search, query);
+  assert.equal(seen[7]?.method, "GET");
+  assert.equal(seen[7]?.url.pathname, "/v1/sandboxes/s/files");
+  assert.equal(seen[7]?.url.search, query);
+  assert.equal(seen[8]?.url.pathname, "/v1/sandboxes/s/previews");
+  assert.deepEqual(seen[8]?.json, { port: 3000, visibility: "private" });
+  assert.equal(seen[9]?.url.pathname, "/v1/sandboxes/s/previews/withdraw");
+  assert.deepEqual(seen[9]?.json, { name: "demo", revision: 1 });
+  const cleanup = seen.at(-1)!;
+  assert.equal(cleanup.method, "DELETE");
+  assert.equal(cleanup.url.pathname, "/v1/sandboxes/s");
+  assert.equal(cleanup.body.length, 0);
+  assert.ok(cleanup.headers["idempotency-key"]);
 });
 
-test("project, storage quote, extension and generated job IDs", async (t) => {
+test("project, wallet, storage quote, extension and generated job IDs", async (t) => {
   const storage = { json: { storage: { save: "save", quote: "price", maximum: 20, micros_per_gib_second: 0, micros_per_gib_30_days: 20_000 } } };
-  const replies: Reply[] = [{ json: { selected: "p" } }, { json: running }, storage, storage, storage,
+  const replies: Reply[] = [{ json: { selected: "p" } }, { json: { available: 5 } }, { json: running }, storage, storage, storage,
     "drop", { status: 202, json: { job: "j", pending: true } }];
   const { heaven, seen, close } = await serve(() => replies.shift()!);
   t.after(close);
   const api = heaven.sandboxes;
   assert.equal((await api.project()).selected, "p");
+  assert.equal((await api.wallet()).available, 5);
   const box = await api.connect("s");
   assert.equal((await box.storage("save")).storage.save, "save");
   const price = (await box.quote(90)).storage;
@@ -73,12 +132,16 @@ test("project, storage quote, extension and generated job IDs", async (t) => {
   assert.equal(price.micros_per_gib_30_days, 20_000);
   await box.extend(price.quote!, { requestId: "extend-1" });
   await box.exec("true", { wait: false });
-  assert.equal(seen[2]?.url.searchParams.get("save"), "save");
-  assert.deepEqual(seen[3]?.json, { sandbox: "s", seconds: 90 });
-  assert.deepEqual(seen[4]?.json, { sandbox: "s", quote: "price" });
-  assert.equal(seen[4]?.headers["idempotency-key"], "extend-1");
-  assert.deepEqual(seen[5]?.json, seen[6]?.json);
-  for (const r of seen.slice(5)) assert.equal(r.json.job, r.headers["idempotency-key"]);
+  assert.deepEqual(seen.slice(0, 3).map((r) => r.url.pathname), ["/v1/project/", "/v1/project/wallet", "/v1/sandboxes/s"]);
+  assert.equal(seen[3]?.url.pathname, "/v1/sandboxes/s/storage");
+  assert.equal(seen[3]?.url.searchParams.get("save"), "save");
+  assert.equal(seen[4]?.url.pathname, "/v1/sandboxes/s/storage/quote");
+  assert.deepEqual(seen[4]?.json, { seconds: 90 });
+  assert.equal(seen[5]?.url.pathname, "/v1/sandboxes/s/storage/extend");
+  assert.deepEqual(seen[5]?.json, { quote: "price" });
+  assert.equal(seen[5]?.headers["idempotency-key"], "extend-1");
+  assert.deepEqual(seen[6]?.json, seen[7]?.json);
+  for (const r of seen.slice(6)) assert.equal(r.json.job, r.headers["idempotency-key"]);
 });
 
 test("poll failures keep the ticket or job ID and list exposes the creation time", async (t) => {
@@ -88,7 +151,7 @@ test("poll failures keep the ticket or job ID and list exposes the creation time
     { status: 202, json: queued }, denied, { json: running },
     { status: 202, json: { job: "j", pending: true } }, denied,
     { json: { job: "j", pending: false, exit_code: 7 } },
-    { json: { sandboxes: [{ ...running, created_at: created }] } },
+    { json: { sandboxes: [{ ...running, created_at: created, persistence: "files" }] } },
   ];
   const { heaven, seen, close } = await serve(() => replies.shift()!);
   t.after(close);
@@ -108,6 +171,157 @@ test("poll failures keep the ticket or job ID and list exposes the creation time
   assert.equal(box.createdAt, undefined);
   await assert.rejects(box.exec("cmd"), refused("j"));
   assert.equal((await box.result("j")).exitCode, 7);
-  assert.equal((await api.list())[0]?.createdAt, created);
-  assert.deepEqual(seen.map((r) => r.method), ["POST", "GET", "GET", "POST", "GET", "GET", "GET"]);
+  const [listed] = await api.list();
+  assert.equal(listed?.createdAt, created);
+  assert.equal(listed?.status.persistence, "files");
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.url.pathname}`), [
+    "POST /v1/sandboxes", "GET /v1/sandbox-tickets/t", "GET /v1/sandbox-tickets/t",
+    "POST /v1/sandboxes/s/exec", "GET /v1/sandboxes/s/jobs/j", "GET /v1/sandboxes/s/jobs/j", "GET /v1/sandboxes",
+  ]);
+});
+
+test("stop needs files and suspend needs memory, and a mismatch fails with the ticket and final snapshot", async (t) => {
+  const replies: Reply[] = [
+    { status: 202, json: { ...running, ticket: "stop-t", phase: "closing", pending: true } }, { json: { ...stopped, ticket: "stop-t" } },
+    { status: 202, json: { ...running, ticket: "sus-t", phase: "closing", pending: true } }, { json: { ...stopped, ticket: "sus-t" } },
+    { json: { ...suspended, ticket: "bare", persistence: undefined } },
+    { json: { ...suspended, ticket: "mem" } },
+    { json: { ...suspended, ticket: "ok" } },
+  ];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const box = new Sandbox(heaven, running);
+  function mismatch(ticket: string, persistence: string | undefined) {
+    return (err: unknown) => {
+      assert(err instanceof SandboxFailed);
+      assert(err instanceof HeavenError);
+      assert.equal(err.kind, "sandbox_failed");
+      assert.equal(err.operationId, ticket);
+      assert.equal(err.handle.ticket, ticket);
+      assert.equal(err.handle.pending, false);
+      assert.equal(err.handle.status.outcome, "suspended");
+      assert.equal(err.handle.status.persistence, persistence);
+      return true;
+    };
+  }
+
+  const done = await box.stop({ requestId: "stop-1" });
+  assert.equal(done.status.persistence, "files");
+  await assert.rejects(box.suspend(), mismatch("sus-t", "files"));
+  await assert.rejects(box.suspend(), mismatch("bare", undefined));
+  await assert.rejects(box.stop(), mismatch("mem", "memory"));
+  assert.equal((await box.suspend()).status.persistence, "memory");
+
+  // Each wait read its own ticket and sent no further change.
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.url.pathname}`), [
+    "POST /v1/sandboxes/s/stop", "GET /v1/sandbox-tickets/stop-t",
+    "POST /v1/sandboxes/s/suspend", "GET /v1/sandbox-tickets/sus-t",
+    "POST /v1/sandboxes/s/suspend", "POST /v1/sandboxes/s/stop", "POST /v1/sandboxes/s/suspend",
+  ]);
+  for (const r of seen.filter((r) => r.method === "POST")) {
+    assert.deepEqual(r.json, {});
+    assert.ok(r.headers["idempotency-key"]);
+  }
+  assert.equal(seen[0]?.headers["idempotency-key"], "stop-1");
+});
+
+test("start and resume send only size and seconds, and delete retries exactly with no body", async (t) => {
+  const replies: Reply[] = [
+    { json: { ...suspended, phase: "suspended" } },
+    { status: 202, json: { ...running, ticket: "r", phase: "resuming", pending: true } }, { json: { ...running, ticket: "r" } },
+    { json: { ...running, ticket: "st" } },
+    { json: { ...running, ticket: "bad", phase: "closed", outcome: "cancelled" } },
+    "drop", { json: closed },
+    { json: { ...stopped, ticket: "wrong" } },
+  ];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const box = await heaven.sandboxes.connect("s");
+  assert.equal(box.status.phase, "suspended");
+  assert.equal(box.status.persistence, "memory");
+
+  const resumed = await box.resume({ size: "small", seconds: 120, requestId: "resume-1" });
+  assert.equal(resumed.status.phase, "running");
+  assert.equal((await box.start()).ticket, "st");
+  await assert.rejects(box.start({ seconds: 60 }), (err: unknown) => err instanceof SandboxFailed && err.operationId === "bad" && err.message === "cancelled");
+
+  const gone = await box.delete({ requestId: "delete-1" });
+  assert.equal(gone.status.outcome, "destroyed");
+  await assert.rejects(box.destroy(), { kind: "sandbox_failed", operationId: "wrong" });
+
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.url.pathname}`), [
+    "GET /v1/sandboxes/s",
+    "POST /v1/sandboxes/s/resume", "GET /v1/sandbox-tickets/r",
+    "POST /v1/sandboxes/s/start", "POST /v1/sandboxes/s/start",
+    "DELETE /v1/sandboxes/s", "DELETE /v1/sandboxes/s", "DELETE /v1/sandboxes/s",
+  ]);
+  assert.deepEqual(seen[1]?.json, { size: "small", seconds: 120 });
+  assert.equal(seen[1]?.headers["idempotency-key"], "resume-1");
+  assert.deepEqual(seen[3]?.json, {});
+  assert.deepEqual(seen[4]?.json, { seconds: 60 });
+  for (const r of seen.slice(5)) {
+    assert.equal(r.body.length, 0);
+    assert.equal(r.headers["content-type"], undefined);
+  }
+  assert.deepEqual(seen.slice(5, 7).map((r) => r.headers["idempotency-key"]), ["delete-1", "delete-1"]);
+  assert.ok(seen[7]?.headers["idempotency-key"]);
+  assert.notEqual(seen[7]?.headers["idempotency-key"], "delete-1");
+});
+
+test("detached changes return on acceptance, and a timed-out handle waits again on its ticket", async (t) => {
+  const pending = (ticket: string) => ({ status: 202, json: { ...running, ticket, phase: "closing", pending: true } });
+  const replies: Reply[] = [
+    pending("d"), { json: { ...stopped, ticket: "d" } },
+    pending("w"), { json: { ...suspended, ticket: "w", phase: "closing", pending: true } }, { json: { ...stopped, ticket: "w" } },
+    pending("x"), { json: { ...closed, ticket: "x" } },
+  ];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const box = new Sandbox(heaven, running);
+
+  const detached = await box.stop({ wait: false });
+  assert.equal(detached.pending, true);
+  assert.equal(seen.length, 1);
+  assert.equal((await detached.wait()).status.persistence, "files");
+
+  // The handle keeps what the suspend asked for, so a later wait still checks it.
+  const timeout = await box.suspend({ timeoutMs: 0 }).catch((err: unknown) => err);
+  assert(timeout instanceof SandboxTimeout);
+  assert.equal(timeout.handle.pending, true);
+  await assert.rejects((timeout.handle as Sandbox).wait(), (err: unknown) => err instanceof SandboxFailed && err.operationId === "w");
+
+  const abort = new AbortController();
+  const deleting = box.delete({ signal: abort.signal });
+  setTimeout(() => abort.abort(), 100);
+  await assert.rejects(deleting, { name: "AbortError" });
+  assert.equal((await heaven.sandboxes.ticket("x")).status.outcome, "destroyed");
+
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.url.pathname}`), [
+    "POST /v1/sandboxes/s/stop", "GET /v1/sandbox-tickets/d",
+    "POST /v1/sandboxes/s/suspend", "GET /v1/sandbox-tickets/w", "GET /v1/sandbox-tickets/w",
+    "DELETE /v1/sandboxes/s", "GET /v1/sandbox-tickets/x",
+  ]);
+});
+
+test("path segments are checked before anything is sent", async (t) => {
+  const { heaven, seen, close } = await serve(() => ({ json: running }));
+  t.after(close);
+  const api = heaven.sandboxes;
+  const box = new Sandbox(heaven, running);
+  const invalid = { kind: "invalid" };
+  for (const bad of ["", "../x", "a/b", "a\\b", "..", "https://evil.example", "//evil.example", "a?b", "a#b", "a%2fb", "é", "x".repeat(65)]) {
+    await assert.rejects(api.connect(bad), invalid, bad);
+    await assert.rejects(api.ticket(bad), invalid, bad);
+    await assert.rejects(box.result(bad), invalid, bad);
+    await assert.rejects(box.logs(bad), invalid, bad);
+    await assert.rejects(box.exec("true", { requestId: bad }), invalid, bad);
+    const stray = new Sandbox(heaven, { ...running, sandbox: bad, ticket: bad, pending: true });
+    await assert.rejects(stray.delete(), invalid, bad);
+    await assert.rejects(stray.readFile("/etc/hostname"), invalid, bad);
+    await assert.rejects(stray.cancel(), invalid, bad);
+    await assert.rejects(stray.wait(), invalid, bad);
+  }
+  assert.equal(seen.length, 0);
+  await api.connect("A-z_09".padEnd(64, "x"));
+  assert.equal(seen[0]?.url.pathname, `/v1/sandboxes/${"A-z_09".padEnd(64, "x")}`);
 });

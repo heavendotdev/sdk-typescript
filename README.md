@@ -21,7 +21,7 @@ Set a spending cap and fund your project in the dashboard. Create a project
 key with `create`, `status`, `exec`, `result` and `destroy` for this example.
 Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
 (hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
-a temporary sandbox, runs a command and destroys the sandbox when the block exits.
+a temporary sandbox, runs a command and deletes the sandbox when the block exits.
 
 ```ts
 import { Heaven } from "@heavendotdev/sdk";
@@ -34,9 +34,56 @@ await api.withSandbox({ seconds: 60 }, async (box) => {
 });
 ```
 
-Await a single operation or use `Promise.all` for concurrency. For detached work save the ticket from `await api.create({ wait: false })` and reconnect with `await api.ticket(ticket)`. Use `timeoutMs` or an `AbortSignal` to stop waiting. A `SandboxTimeout` exposes the last snapshot as `handle`.
+Await a single operation or use `Promise.all` for concurrency. For detached work save the ticket from `await api.create({ wait: false })` and reconnect with `await api.ticket(ticket)`. Use `timeoutMs` or an `AbortSignal` to stop waiting. A `SandboxTimeout` exposes the last snapshot as `handle`, and `await err.handle.wait()` waits again on the same ticket.
 
-Check the current project and allowed actions with `await api.project()`. For a suspended sandbox, `await box.storage()` returns the storage record. Paused and stopped sandboxes have free storage with no expiration. We’ll email you at least 30 days before introducing storage charges or retention limits.
+### Fork a stopped sandbox
+
+Use `const child = await stopped.fork()` on the handle returned by stop. The new sandbox
+has its own disk, identity and bill. The parent stays stopped. The disk
+copy includes saved credentials. Grant `fork` and `create`, plus `status`
+to wait for the child.
+
+### Stop, suspend, start and resume
+
+`stop` keeps the sandbox's files and works on every size. `suspend` also
+keeps its memory on any non-nested size.
+
+```ts
+const box = await api.create({ seconds: 600 });
+const stopped = await box.stop(); // persistence "files"
+const started = await stopped.start({ seconds: 600 });
+
+const saver = await api.create({ size: "small", seconds: 600 });
+const paused = await saver.suspend(); // persistence "memory"
+const resumed = await paused.resume({ size: "small", seconds: 600 });
+
+await Promise.all([started.delete(), resumed.delete()]);
+```
+
+Start and resume keep the original size, nesting mode and template version.
+For a prepared template, take `size`, `nested`, the template ID and its digest
+from the same project offer in `hvn sandbox templates --json`.
+
+```typescript
+await api.create({ size, nested, template: id, templateDigest: digest })
+```
+
+A finished stop or suspend has phase `closed`, outcome `suspended` and
+`status.persistence` set to `files` or `memory`. A stop that kept no files,
+or a suspend that kept no memory, fails its wait with `SandboxFailed`.
+Its `operationId` is the ticket and its `handle` the final snapshot. The
+SDK never retries with another kind of save. `start` and `resume` take an
+optional `size` and `seconds` and wait for `running`. `delete` waits for
+`closed` with outcome `destroyed`, and `destroy` does the same. Each takes
+`wait: false`, `timeoutMs`, `signal` and `requestId`. `connect` by ID or
+name can show a stopped or suspended sandbox with phase `suspended` and
+its `persistence`.
+
+Cancel queued work with `await box.cancel()`. IDs, names, tickets and job
+IDs are 1 to 64 ASCII letters, digits, dashes or underscores. Any other
+value is refused before a request is sent.
+
+Check the current project and allowed actions with `await api.project()`. For a suspended sandbox, `await box.storage()` returns the storage record. Storage is free for paused sandboxes, stopped sandboxes and named snapshots. None of them expire. We’ll email you at least 30 days before introducing storage charges or retention limits.
 
 `storage.free_until` and `storage.expires_at` are both zero for a current save. Older receipts keep their original dates and show the settled charge in US microdollars in `storage.charged`.
 
@@ -54,15 +101,23 @@ start new work.
 
 A timeout only stops the local wait. If creation times out before the
 cleanup block starts, reconnect by ticket. You can cancel queued work
-with the `cancel` scope or destroy the sandbox if it started. Once
-entered, the block destroys its sandbox on exit even if a command times
-out. To keep work across disconnects, create the sandbox outside that
+with `cancel` or delete the sandbox if it started. Once entered, the
+block deletes its sandbox on exit even if a command times out. To keep work across disconnects, create the sandbox outside that
 block and save its stable ID and ticket.
 
 List entries expose the RFC 3339 creation time in `box.createdAt`, or
-`undefined` when absent. File transfers support up to 1 MiB. Read logs from
+`undefined` when absent. The single-call file methods support up to 1 MiB. Read logs from
 the next byte offset while pending. Web previews are private by default.
 Only share an expiring link or make a preview public when intended.
+
+Use `box.transfer` for [resumable transfers](https://runtime.heaven.dev/docs/files#resumable) under `/work`.
+Keep the ticket returned by `start`. Send up to 512 KiB of bytes per chunk
+and verify the whole file with a SHA-256 digest at `commit`.
+
+### Limit outbound access
+
+With SDK 0.4.0, use `{ outbound: "off" }` at creation to disable outbound access.
+The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
 ## Computers
 
