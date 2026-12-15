@@ -10,10 +10,14 @@ export interface SandboxOptions extends ChangeOptions {
 }
 
 export interface SandboxCreateOptions extends SandboxOptions {
-  /** Set "off" to disable outbound access for this sandbox. */
-  outbound?: "off";
+  /** Set "off" to disable outbound access or "integrations" to allow only the managed gateway. */
+  outbound?: "off" | "integrations";
+  idleSeconds?: number;
+  onIdle?: "memory" | "files";
   /** Boot from this named disk. Omit size, nested, outbound and template. */
   snapshot?: string;
+  /** Total compute budget in US microdollars across all runs of this sandbox. */
+  budgetMicros?: number;
   name?: string;
   nested?: boolean;
   template?: string;
@@ -23,7 +27,7 @@ export interface SandboxCreateOptions extends SandboxOptions {
 }
 
 /** Options of `start` and `resume`: an optional original size and new lifetime. */
-export type SandboxStartOptions = Omit<SandboxCreateOptions, "snapshot" | "outbound" | "name" | "nested" | "template" | "templateDigest">;
+export type SandboxStartOptions = Omit<SandboxCreateOptions, "idleSeconds" | "onIdle" | "snapshot" | "outbound" | "name" | "budgetMicros" | "nested" | "template" | "templateDigest">;
 
 /** A named disk save. Times are Unix nanoseconds. */
 export interface SandboxSnapshot {
@@ -48,6 +52,7 @@ function snapshotReceipt(data: SnapshotResponse): SandboxSnapshot {
 
 /** A snapshot of a project's sandbox. Numeric timestamps are Unix nanoseconds. */
 export interface SandboxStatus {
+  idle?: { on_idle: "files" | "memory"; seconds: number; check_after: number };
   sandbox: string;
   /** RFC 3339 creation time provided by list responses. */
   created_at?: string;
@@ -224,30 +229,35 @@ function shortfall(goal: SandboxGoal, status: SandboxStatus): string | undefined
   return `The ${goal === "stopped" ? "stop" : "suspend"} finished with ${got}, not "${kept}".`;
 }
 
+async function pause(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, 250);
+    function stop() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 async function poll<T extends Sandbox | SandboxJob>(
   current: T,
   options: SandboxOptions,
   read: (signal: AbortSignal) => Promise<T>,
+  waiting: (item: T) => boolean = item => item.pending,
 ): Promise<T> {
-  if (!current.pending) return current;
+  if (!waiting(current)) return current;
   const { timeoutMs = 60_000, signal: caller } = options;
   if (timeoutMs <= 0) throw new SandboxTimeout(current);
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
   try {
-    while (current.pending) {
-      signal.throwIfAborted();
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          signal.removeEventListener("abort", stop);
-          resolve();
-        }, 250);
-        function stop() {
-          clearTimeout(timer);
-          reject(signal.reason);
-        }
-        signal.addEventListener("abort", stop, { once: true });
-      });
+    while (waiting(current)) {
+      await pause(signal);
       current = await read(signal);
     }
     return current;
@@ -279,11 +289,80 @@ export class Sandboxes {
   /** Create and wait for running. Set `wait: false` to return after acceptance. */
   async create(options: SandboxCreateOptions = {}): Promise<Sandbox> {
     const { name, size, seconds, outbound, snapshot, nested, template, templateDigest } = options;
+    if (options.budgetMicros !== undefined && (!Number.isSafeInteger(options.budgetMicros) || options.budgetMicros < 1)) {
+      throw new RangeError("budgetMicros must be a positive safe integer.");
+    }
     const data = await send<SandboxStatus>(this.#client, "POST", SANDBOXES, {
-      name, size, seconds, outbound, snapshot, nested, template, template_digest: templateDigest,
+      budget_micros: options.budgetMicros,
+      name, size, seconds, outbound, snapshot, nested, idle_seconds: options.idleSeconds, on_idle: options.onIdle, template, template_digest: templateDigest,
     }, options);
     const box = new Sandbox(this.#client, data, "running");
     return options.wait === false ? box : box.wait(options);
+  }
+
+  /**
+   * Run one command per temporary sandbox. Jobs retain input order and nonzero exits.
+   * Each worker finishes cleanup before taking another command. An API error stops
+   * submissions and waits for active workers to clean up. timeoutMs applies per wait.
+   */
+  async runBatch(commands: readonly string[], options: Pick<SandboxCreateOptions,
+    "snapshot" | "size" | "template" | "templateDigest" | "outbound" | "timeoutMs" | "signal">
+    & { maxConcurrency: number; seconds: number }): Promise<SandboxJob[]> {
+    const { maxConcurrency, seconds, signal, timeoutMs, snapshot, size, template, templateDigest, outbound } = options;
+    if (![maxConcurrency, seconds].every(n => Number.isSafeInteger(n) && n > 0)) {
+      throw new RangeError("maxConcurrency and seconds must be positive integers");
+    }
+    if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0)) {
+      throw new RangeError("timeoutMs must be positive and finite");
+    }
+    const items = Array.from(commands);
+    if (!Array.isArray(commands) || items.some(c => typeof c !== "string" || !c.trim())) {
+      throw new TypeError("pass an array of non-empty commands");
+    }
+    const results: SandboxJob[] = [];
+    let next = 0;
+    let stopped = false;
+    const worker = async () => {
+      try {
+        while (!stopped && next < items.length) {
+          signal?.throwIfAborted();
+          const index = next++;
+          // Take the receipt even if the caller aborts during creation.
+          let box = await this.create({ snapshot, size, seconds, template, templateDigest, outbound, wait: false });
+          try {
+            box = await box.wait({ timeoutMs, signal });
+            signal?.throwIfAborted();
+            results[index] = await box.exec(items[index]!, { timeoutMs, signal });
+          } catch (error) {
+            stopped = true;
+            throw error;
+          } finally {
+            await this.#cleanupBatch(box);
+          }
+        }
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    };
+    const workers = Array.from({ length: Math.min(maxConcurrency, items.length) }, worker);
+    const settled = await Promise.allSettled(workers);
+    for (const result of settled) if (result.status === "rejected") throw result.reason;
+    return results;
+  }
+
+  async #cleanupBatch(box: Sandbox): Promise<void> {
+    if (box.status.phase === "queued") {
+      try {
+        await box.cancel();
+        return;
+      } catch (error) {
+        if (!(error instanceof HeavenError && error.status === 409)) throw error;
+        // Dispatch won the race. Destroy only this accepted sandbox.
+        box = await this.ticket(box.ticket);
+      }
+    }
+    if (box.status.phase !== "closed" || box.status.persistence) await box.delete();
   }
 
   /** Delete a temporary sandbox when the callback resolves or throws. */
@@ -371,10 +450,36 @@ export class Sandbox {
     return new Sandbox(this.#client, await send(this.#client, "POST", ticketPath(this.ticket, "cancel"), {}, options));
   }
 
-  /** Name the verified disk save, including any credentials stored on disk. */
-  async snapshot(name: string, options: ChangeOptions = {}): Promise<SandboxSnapshot> {
+  /** Wait for this save ticket to have a verified backup. Defaults to five minutes. */
+  async waitDurable(options: CallOptions & { timeoutMs?: number } = {}): Promise<Sandbox> {
+    const { timeoutMs = 300_000, signal } = options;
+    if (!this.ticket || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new RangeError("a save ticket and finite non-negative timeout are required");
+    }
+    const saved = await poll<Sandbox>(this, { timeoutMs, signal }, async signal =>
+      new Sandbox(this.#client, await get(this.#client, ticketPath(this.ticket), {}, signal, this.ticket), this.#goal),
+      box => {
+        if (box.id !== this.id || box.ticket !== this.ticket) {
+          throw new SandboxFailed("The save ticket changed while waiting for a backup", box, this.ticket);
+        }
+        if (box.pending) return true;
+        const { outcome, persistence, checkpoint } = box.status;
+        if (outcome !== "suspended" || (persistence !== "files" && persistence !== "memory") ||
+            (checkpoint !== "local" && checkpoint !== "durable")) {
+          throw new SandboxFailed(`Cannot use checkpoint ${checkpoint} for ticket ${this.ticket}`, box, this.ticket);
+        }
+        return checkpoint === "local";
+      });
+    const failed = this.#goal && shortfall(this.#goal, saved.status);
+    if (failed) throw new SandboxFailed(failed, saved, this.ticket);
+    return saved;
+  }
+
+  /** Name this disk save, including any saved credentials. Optionally wait for verification. */
+  async snapshot(name: string, options: ChangeOptions & { waitForDurable?: boolean; timeoutMs?: number } = {}): Promise<SandboxSnapshot> {
+    const source = options.waitForDurable ? await this.waitDurable(options) : this;
     const data = await send<SnapshotResponse>(this.#client, "POST", sandboxPath(this.id, "snapshots"), {
-      snapshot: name, source_ticket: this.ticket || undefined,
+      snapshot: name, source_ticket: source.ticket || undefined,
     }, options);
     return snapshotReceipt(data);
   }
@@ -515,6 +620,23 @@ export class SandboxJob {
   /** Decode combined output as UTF-8. */
   get text(): string {
     return new TextDecoder().decode(this.output);
+  }
+
+  /** Follow combined output by byte offset. Aborting stops the reader and leaves the job running. */
+  async *stream(offset = 0, options: CallOptions = {}): AsyncGenerator<Uint8Array> {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Expected a nonnegative byte offset.");
+    const signal = options.signal ?? new AbortController().signal;
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await this.sandbox.logs(this.job, offset, { signal });
+      if (chunk.next !== offset + chunk.output.length || typeof chunk.pending !== "boolean") {
+        throw new HeavenError("sandbox_failed", "Invalid job output position.", { operationId: this.job });
+      }
+      if (chunk.output.length) yield chunk.output;
+      if (!chunk.pending) return;
+      offset = chunk.next;
+      await pause(signal);
+    }
   }
 
   /** Wait for the job. Nonzero exits are returned in `exitCode`. */

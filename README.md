@@ -310,3 +310,21 @@ The tests (`test/`) run the client against a loopback server answering
 what the lobby answered for the docs (`web/apps/docs/generated/responses.json`)
 on the routes the catalog derives (`reference.json`), with a dummy key. A
 test also checks that each typed method's route is the catalog's.
+
+## Follow sandbox output
+
+Start a detached command with the logs permission, then read combined output as bytes. To reconnect, pass the byte count already received to `stream`.
+
+```typescript
+for await (const chunk of job.stream()) process.stdout.write(chunk);
+```
+
+Use `sandboxes.runBatch` to [run commands in temporary sandboxes](https://runtime.heaven.dev/docs/sdks#batch) with a concurrency limit and automatic cleanup.
+
+Use `waitForDurable: true` with `snapshot` on a stopped sandbox to [reuse installed dependencies](https://runtime.heaven.dev/docs/sdks#prepare) after the backup is verified. Remove saved credentials first.
+
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idleSeconds: 300, onIdle: "memory"` at creation. Use the files mode with nested VMs.
+
+Use `budgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+
+Pass `outbound: "integrations"` to [restrict a sandbox to the managed gateway](https://runtime.heaven.dev/docs/sandboxes#outbound). The sandbox still needs a separate grant for each service.

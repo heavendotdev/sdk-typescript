@@ -45,11 +45,11 @@ test("project key, detached ticket, timeout, abort, cancellation and failed tran
   ];
   const { heaven, seen, close } = await serve(() => replies.shift()!, { apiKey: "project-key" });
   t.after(close);
-  const box = await heaven.sandboxes.create({ name: "demo", wait: false, nested: true, template: "a".repeat(64), templateDigest: "b".repeat(64) });
+  const box = await heaven.sandboxes.create({ name: "demo", wait: false, nested: true, idleSeconds: 30, onIdle: "files", template: "a".repeat(64), templateDigest: "b".repeat(64) });
   assert.equal(seen[0]?.headers.authorization, "Bearer project-key");
   assert.equal(seen[0]?.method, "POST");
   assert.equal(seen[0]?.url.pathname, "/v1/sandboxes");
-  assert.deepEqual(seen[0]?.json, { name: "demo", nested: true, template: "a".repeat(64), template_digest: "b".repeat(64) });
+  assert.deepEqual(seen[0]?.json, { name: "demo", nested: true, idle_seconds: 30, on_idle: "files", template: "a".repeat(64), template_digest: "b".repeat(64) });
   await assert.rejects(box.wait({ timeoutMs: 5 }), SandboxTimeout);
   await assert.rejects(box.wait({ signal: AbortSignal.abort() }), { name: "AbortError" });
   const found = await heaven.sandboxes.ticket(box.ticket);
@@ -324,4 +324,116 @@ test("path segments are checked before anything is sent", async (t) => {
   assert.equal(seen.length, 0);
   await api.connect("A-z_09".padEnd(64, "x"));
   assert.equal(seen[0]?.url.pathname, `/v1/sandboxes/${"A-z_09".padEnd(64, "x")}`);
+});
+
+test("stream resumes on byte boundaries, waits through quiet polls and stops at completion", async (t) => {
+  const replies: Reply[] = [{json: running}, {json: { job: "j", pending: true }},
+    {json: {output: "/w==", next: 3, pending: true}}, {json: {next: 3, pending: true}},
+    {json: {output: "YQ==", next: 4, pending: false, exit_code: 7}},
+    {json: {output: "YQ==", next: 3, pending: false}}];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const job = await (await heaven.sandboxes.connect("s")).exec("cmd", {requestId: "j", wait: false});
+  const bytes = [];
+  for await (const part of job.stream(2)) bytes.push(...part);
+  assert.deepEqual(bytes, [255, 97]);
+  await assert.rejects(job.stream(3).next(), /position/);
+  await assert.rejects(job.stream(0, {signal: AbortSignal.abort()}).next(), {name: "AbortError"});
+  assert.deepEqual(seen.slice(2).map(r => r.url.searchParams.get("offset")), ["2", "3", "3", "3"]);
+  assert.ok(seen.slice(2).every(r => r.method === "GET" && r.url.pathname.endsWith("/jobs/j/logs")));
+});
+
+test("runBatch bounds live sandboxes, keeps exit codes in order and deletes each one", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const active = new Set<string>();
+  let peak = 0, next = 0;
+  const { heaven, seen, close } = await serve(async r => {
+    if (r.url.pathname === "/v1/sandboxes") {
+      const sandbox = "s" + next++;
+      active.add(sandbox);
+      peak = Math.max(peak, active.size);
+      return { json: { ...running, sandbox } };
+    }
+    const sandbox = r.url.pathname.split("/")[3]!;
+    if (r.method === "DELETE") {
+      active.delete(sandbox);
+      return { json: { ...closed, sandbox } };
+    }
+    if (r.json.command === "0") await gate;
+    if (r.json.command === "1") release();
+    return { json: { sandbox, job: r.json.job, pending: false, exit_code: Number(r.json.command) } };
+  }, { timeoutMs: 2000 });
+  t.after(close);
+  const opts = { maxConcurrency: 2, seconds: 30, snapshot: "ready" };
+  await assert.rejects(heaven.sandboxes.runBatch(["0"], { ...opts, maxConcurrency: 0 }), RangeError);
+  assert.deepEqual(await heaven.sandboxes.runBatch([], opts), []);
+  const jobs = await heaven.sandboxes.runBatch(["0", "1", "2"], opts);
+  assert.deepEqual(jobs.map(j => j.exitCode), [0, 1, 2]);
+  assert.equal(peak, 2);
+  assert.equal(active.size, 0);
+  assert.equal(new Set(seen.map(r => r.headers["idempotency-key"])).size, 9);
+  assert.deepEqual(seen[0]!.json, { seconds: 30, snapshot: "ready" });
+});
+
+test("runBatch cleans up errors, including a cancellation race, and stops submissions", async (t) => {
+  const denied = { status: 403, json: { error: "denied", code: "forbidden" } };
+  for (const replies of [
+    [{ json: running }, denied, { json: closed }],
+    [{ json: queued }, denied, { json: closed }],
+    [{ json: queued }, denied, { status: 409, json: { error: "conflict", code: "conflict" } }, { json: running }, { json: closed }],
+  ]) {
+    const count = replies.length;
+    const { heaven, seen, close } = await serve(() => replies.shift()!);
+    t.after(close);
+    await assert.rejects(heaven.sandboxes.runBatch(["first", "skip"], { seconds: 30, maxConcurrency: 1 }), HeavenError);
+    assert.equal(seen.length, count);
+    assert.equal(seen.filter(r => r.url.pathname === "/v1/sandboxes").length, 1);
+    assert.equal(seen.at(-1)!.url.pathname, seen[1]!.method === "GET" && count === 3
+      ? "/v1/sandbox-tickets/t/cancel" : "/v1/sandboxes/s");
+  }
+});
+
+test("a prepared snapshot waits for verification on the same ticket", async (t) => {
+  const replies: Reply[] = [{ json: running }, { json: { ...queued, phase: "stopping" } },
+    { json: { ...stopped, checkpoint: "local" } }, { json: { ...stopped, checkpoint: "durable" } },
+    { json: { snapshots: [{ snapshot: "ready", phase: "ready" }] } }];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const box = await (await heaven.sandboxes.connect("s")).stop({ wait: false });
+  const receipt = await box.snapshot("ready", { waitForDurable: true, requestId: "pin" });
+  assert.equal(receipt.phase, "ready");
+  assert.deepEqual(seen.slice(2, 4).map(r => r.url.pathname), Array(2).fill("/v1/sandbox-tickets/t"));
+  assert.deepEqual(seen.at(-1)!.json, { snapshot: "ready", source_ticket: "t" });
+  assert.equal(seen.at(-1)!.headers["idempotency-key"], "pin");
+});
+
+test("never snapshot an unverified or changed save", async (t) => {
+  const local = { ...suspended, checkpoint: "local" };
+  for (const reply of [
+    ...["blocked", "expired", "historical"].map(checkpoint => ({ ...local, checkpoint })),
+    { ...local, ticket: "other", checkpoint: "durable" }, { ...local, sandbox: "other", checkpoint: "durable" },
+  ]) {
+    const { heaven, seen, close } = await serve((_, n) => ({ json: n === 1 ? local : reply }));
+    t.after(close);
+    const box = await heaven.sandboxes.connect("s");
+    await assert.rejects(box.waitDurable({ timeoutMs: 0 }), SandboxTimeout);
+    await assert.rejects(box.snapshot("ready", { waitForDurable: true }), SandboxFailed);
+    assert.deepEqual(seen.map(r => r.method), ["GET", "GET"]);
+  }
+});
+
+test("sandbox budget travels in exact microdollars",async (t) => {
+  const {heaven, seen, close} = await serve(() => ({json: running}));
+  t.after(close);
+  await assert.rejects(heaven.sandboxes.create({budgetMicros: 0}), RangeError);
+  await heaven.sandboxes.create({seconds: 60, budgetMicros: 10000});
+  assert.deepEqual(seen[0]?.json, {seconds: 60, budget_micros: 10000});
+});
+
+test("a sandbox can restrict outbound access to integrations", async (t) => {
+  const { heaven, seen, close } = await serve(() => ({ json: running }));
+  t.after(close);
+  await heaven.sandboxes.create({ outbound: "integrations" });
+  assert.deepEqual(seen[0]!.json, { outbound: "integrations" });
 });
