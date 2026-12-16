@@ -1,36 +1,41 @@
 # Heaven TypeScript SDK
 
-[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
-Computer with root access, in pools that share CPU, memory and storage. Start
-with [getting started](https://heaven.dev/docs/getting-started) and the
-[SDK guide](https://heaven.dev/docs/sdks#typescript); [pricing](https://heaven.dev/pricing)
-has the prices.
+Fast, reliable, and cheap sandboxes for coding agents.
 
-A small client for Heaven's `/v1` HTTPS API ([HTTP API guide](https://heaven.dev/docs/http-api)):
-list, read, create, delete, start, stop and restart Computers, follow
-operations, run a bounded command in a Computer, and move files in and out
-of one. Any other command runs
-by its catalog name through `command`. It has no runtime dependencies and
-uses the runtime's `fetch` (Node 20.3 or newer, Deno, Bun).
+Run tests in a Linux VM from TypeScript. Disconnect while a job runs,
+retrieve its output by ID and [save the sandbox](https://heaven.dev/docs/saves) for later.
 
-Install it with `npm install @heavendotdev/sdk`.
+[Quickstart](https://heaven.dev/docs/getting-started) | [TypeScript guide](https://heaven.dev/docs/sdks#typescript) | [Prices](https://heaven.dev/docs/spending#prices)
+
+## Installation
+
+Run `npm install @heavendotdev/sdk`. Use an ES module on Node.js 20.3 or newer,
+Deno or Bun. The SDK has no runtime dependencies.
 
 ## Project sandboxes
 
-Set a spending cap and fund your project in the dashboard. Create a project
-key with `create`, `status`, `exec`, `result` and `destroy` for this example.
-Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
-(hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
-a temporary sandbox, runs a command and deletes the sandbox when the block exits.
+For local development in Node.js, [install the CLI](https://heaven.dev/docs/cli#install)
+and run `hvn auth login` once. The SDK uses your selected project.
+After `hvn project use`, restart your program.
+
+For apps, CI and other runtimes, set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys#permissions)
+with `create`, `status`, `exec`, `result` and `destroy`. A key takes precedence
+over your CLI sign-in. For another deployment, also set `HEAVEN_DOMAIN` to
+its API hostname.
+
+This [example](https://github.com/heavendotdev/sdk-typescript/blob/main/examples/usage.ts)
+creates a sandbox with a 60-second running limit. It starts `uname -s`,
+looks up the result by job ID, prints `Linux` and requests deletion on exit.
 
 ```ts
 import { Heaven } from "@heavendotdev/sdk";
 
 const api = new Heaven().sandboxes;
 await api.withSandbox({ seconds: 60 }, async (box) => {
-  const job = await box.exec("printf hello", { wait: false });
-  const result = await box.result(job.job);
-  console.log((await result.wait()).text);
+  const job = await box.exec("uname -s", { wait: false });
+  const result = await (await box.result(job.job)).wait();
+  if (result.exitCode !== 0) throw new Error(result.text);
+  console.log(result.text.trimEnd());
 });
 ```
 
@@ -116,10 +121,33 @@ and verify the whole file with a SHA-256 digest at `commit`.
 
 ### Limit outbound access
 
-With SDK 0.4.0, use `{ outbound: "off" }` at creation to disable outbound access.
+Use `{ outbound: "off" }` at creation to disable outbound access.
 The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
-## Computers
+### Follow sandbox output
+
+Start a detached command with the logs permission, then read combined output as bytes. To reconnect, pass the byte count already received to `stream`.
+
+```typescript
+for await (const chunk of job.stream()) process.stdout.write(chunk);
+```
+
+Use `sandboxes.runBatch` to [run commands in temporary sandboxes](https://runtime.heaven.dev/docs/sdks#batch) with a concurrency limit and automatic cleanup.
+
+Use `waitForDurable: true` with `snapshot` on a stopped sandbox to [reuse installed dependencies](https://runtime.heaven.dev/docs/sdks#prepare) after the backup is verified. Remove saved credentials first.
+
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idleSeconds: 300, onIdle: "memory"` at creation. Use the files mode with nested VMs.
+
+Use `budgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+
+Pass `outbound: "integrations"` to [restrict a sandbox to the managed gateway](https://runtime.heaven.dev/docs/sandboxes#outbound). The sandbox still needs a separate grant for each service.
+
+## Legacy Computers
+
+The following methods use the original Pools service and its own credentials.
+Project keys work with the sandbox API above. If you still use Computers,
+[export your work](https://pools.heaven.dev/docs/snapshots#export) before
+the service closes on December 23, 2026.
 
 ```ts
 import { Heaven, HeavenError } from "@heavendotdev/sdk";
@@ -143,12 +171,6 @@ for await (const c of heaven.computers.each({ pool: "web", states: ["failed"] })
 const pools = await heaven.command("pool view", { pool: "web" });
 ```
 
-In a source checkout, `examples/usage.ts` creates a Computer, waits for it,
-runs a command in it and deletes it:
-`HEAVEN_API_KEY=… node examples/usage.ts my-scratch web`. `npm run example`
-runs the same code against a loopback stand-in answering what the lobby
-answered for the docs, without a key, spending nothing.
-
 | Method | Command | Route |
 | --- | --- | --- |
 | `computers.list(filter)`, `computers.each(filter)` | `view` | `GET /v1/computer/` |
@@ -165,11 +187,11 @@ answered for the docs, without a key, spending nothing.
 | `request({method, path, query, body})` | any | the path given |
 
 Answers are the commands' `data`, typed for the fields programs usually
-read; [OpenAPI specification](https://heaven.dev/docs/openapi.json) has every field, and
+read; [OpenAPI specification](https://pools.heaven.dev/docs/openapi.json) has every field, and
 fields Heaven adds arrive untyped. `command` and `request` answer
 `{data, status, requestId, exitStatus}`.
 
-## Errors
+### Errors
 
 Every refusal is a `HeavenError` carrying Heaven's error as it was sent:
 `kind` (branch on it), `message` (show it; its wording changes),
@@ -177,17 +199,17 @@ Every refusal is a `HeavenError` carrying Heaven's error as it was sent:
 as Stripe's for `payment_required`), `action` (`{command, line}`, the
 command the message suggests) and `retryAfter` (seconds, for
 `rate_limited`, `busy` and an `over_capacity` for a server with no room).
-[The kinds](https://heaven.dev/docs/reference/errors)
+[The kinds](https://pools.heaven.dev/docs/reference/errors)
 are Heaven's, and two come from the client when no answer could be read:
 
 - `unknown` for a change: it may have been done. Read its operation, or
   send it again with the same request ID.
 - `unavailable` for a read: nothing changed; send it again.
 
-## Retries
+### Retries
 
 Each change that [takes a request
-ID](https://heaven.dev/docs/reference/retries) (`create`, `delete`, `start`, `stop`,
+ID](https://pools.heaven.dev/docs/reference/retries) (`create`, `delete`, `start`, `stop`,
 `restart`, and through `command` every one whose catalog entry has the
 `request-id` flag, as the lobby decides) is sent with one as its
 `Idempotency-Key`: yours (`{requestId}`) or one made before sending.
@@ -218,7 +240,7 @@ its output as it is written; a job that must outlast the connection starts
 itself in the background (`nohup CMD >LOG 2>&1 &`) and is checked with
 another `exec`.
 
-## Streamed exec
+### Streamed exec
 
 ```ts
 const run = await heaven.execStream("blog", "make test");
@@ -245,7 +267,7 @@ console.log("exit", run.exitCode); // or: await run.copyTo(process.stdout, proce
   streamed command after an hour, and the minute more lets its last line
   arrive), apart from the client's `timeoutMs` for other requests.
 
-## Files
+### Files
 
 ```ts
 await heaven.files.uploadFile("blog", "site.tar", "/srv/site.tar", { mode: 0o644 });
@@ -283,7 +305,7 @@ Node; the rest uses only `fetch` and web streams.
   download cut short leaves a file already there as it was; one cut short
   starts over. `download` is sent again only while no byte has arrived.
 
-## Where the key goes
+### Where the key goes
 
 The key is sent only to the configured origin: `baseUrl` is HTTPS, or HTTP
 to a loopback address (`localhost`, `127.x.x.x`, `[::1]`) for a local
@@ -291,7 +313,7 @@ stand-in. A `request` path or a catalog route that would leave that origin
 (an absolute URL, `//host`, `/\host`) is refused before anything is sent,
 and redirects are not followed.
 
-## Not in this version
+### Not in this version
 
 - Disk export and live reads (`/v1/events`): use `request` or the
   `heaven` program.
@@ -310,21 +332,3 @@ The tests (`test/`) run the client against a loopback server answering
 what the lobby answered for the docs (`web/apps/docs/generated/responses.json`)
 on the routes the catalog derives (`reference.json`), with a dummy key. A
 test also checks that each typed method's route is the catalog's.
-
-## Follow sandbox output
-
-Start a detached command with the logs permission, then read combined output as bytes. To reconnect, pass the byte count already received to `stream`.
-
-```typescript
-for await (const chunk of job.stream()) process.stdout.write(chunk);
-```
-
-Use `sandboxes.runBatch` to [run commands in temporary sandboxes](https://runtime.heaven.dev/docs/sdks#batch) with a concurrency limit and automatic cleanup.
-
-Use `waitForDurable: true` with `snapshot` on a stopped sandbox to [reuse installed dependencies](https://runtime.heaven.dev/docs/sdks#prepare) after the backup is verified. Remove saved credentials first.
-
-To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idleSeconds: 300, onIdle: "memory"` at creation. Use the files mode with nested VMs.
-
-Use `budgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
-
-Pass `outbound: "integrations"` to [restrict a sandbox to the managed gateway](https://runtime.heaven.dev/docs/sandboxes#outbound). The sandbox still needs a separate grant for each service.

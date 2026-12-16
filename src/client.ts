@@ -1,4 +1,5 @@
 import { HeavenError, type ErrorKind, type ServerError } from "./errors.ts";
+import { projectLogin } from "./login.ts";
 import { Sandboxes } from "./sandboxes.ts";
 import { Files } from "./files.ts";
 import { ExecStream, STREAM_TIMEOUT_MS } from "./stream.ts";
@@ -17,18 +18,15 @@ import type {
   RemovalResults,
 } from "./types.ts";
 
-// A client for Heaven's /v1 API (docs/API.md). Every command is one HTTPS
-// request: a GET with its fields in the query, or a POST with a JSON body.
-// The typed methods cover Computers, operations and exec; `command` runs
-// any other command by its catalog name, routed as the catalog says.
+// Project sandboxes and the legacy Computer command API share this HTTP client.
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.8.0";
 
 /** A command's fields: strings, numbers, switches, lists and objects, as docs/COMMAND_REFERENCE.md names them. */
 export type Fields = Record<string, unknown>;
 
 export interface HeavenOptions {
-  /** A project key, API key or signed token (`heaven0…`). Defaults to `HEAVEN_API_KEY`. */
+  /** A project key, API key or signed token (`heaven0…`). Defaults to `HEAVEN_API_KEY`. In Node.js, a sandbox client without a key or base URL uses the project saved by `hvn auth login`. */
   apiKey?: string;
   /**
    * Heaven's address. Defaults to `https://` + `HEAVEN_DOMAIN`, else
@@ -169,12 +167,16 @@ const RESEND_AFTER_MS = 1000;
 
 export class Heaven {
   readonly baseUrl: string;
+  /** Create a Linux sandbox or reconnect to one. */
   readonly sandboxes: Sandboxes;
+  /** Computers in legacy pools. */
   readonly computers: Computers;
   readonly operations: Operations;
   /** Files in a Computer: upload and download. */
   readonly files: Files;
   readonly #apiKey: string | undefined;
+  readonly #readLogin?: () => ReturnType<typeof projectLogin>;
+  #login?: ReturnType<typeof projectLogin>;
   readonly #timeoutMs: number;
   readonly #sandboxFileTimeoutMs: number;
   readonly #retries: number;
@@ -184,8 +186,14 @@ export class Heaven {
   readonly #catalog = new Map<string, Promise<CommandEntry>>();
 
   constructor(options: HeavenOptions = {}) {
-    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+    const proc = (globalThis as { process?: { env?: Record<string, string | undefined>; platform?: string } }).process;
+    const env = proc?.env ?? {};
     this.#apiKey = options.apiKey ?? env.HEAVEN_API_KEY;
+    if (this.#apiKey === undefined && options.baseUrl === undefined && proc?.platform) {
+      const { HOME, XDG_CONFIG_HOME, LOCALAPPDATA, HEAVEN_DOMAIN, HEAVEN_PROJECT_ID } = env;
+      const platform = proc.platform;
+      this.#readLogin = () => projectLogin({ HOME, XDG_CONFIG_HOME, LOCALAPPDATA, HEAVEN_DOMAIN, HEAVEN_PROJECT_ID }, platform);
+    }
     this.baseUrl = (options.baseUrl ?? `https://${env.HEAVEN_DOMAIN || "heaven.dev"}`).replace(/\/+$/, "");
     this.#origin = checkedOrigin(this.baseUrl);
     this.#timeoutMs = options.timeoutMs ?? 60_000;
@@ -204,8 +212,18 @@ export class Heaven {
    * a {@link HeavenError}. The other methods are built on it.
    */
   async request<T = unknown>(spec: RequestSpec): Promise<Answer<T>> {
-    const url = this.#url(spec.path, spec.query);
+    let url = this.#url(spec.path, spec.query);
     const headers = this.#headers();
+    if (this.#readLogin && bareJson(spec.path)) {
+      if (url.pathname !== spec.path || spec.path.includes("%")) throw new HeavenError("invalid", "Invalid project path.");
+      const login = await (this.#login ??= this.#readLogin());
+      if (url.searchParams.getAll("project").some(id => id !== login.project)) {
+        throw new HeavenError("invalid", "Choose the project with hvn project use.");
+      }
+      url = new URL("https://" + login.host + url.pathname + url.search);
+      url.searchParams.set("project", login.project);
+      headers.Authorization = "Bearer " + login.token;
+    }
     if (spec.requestId !== undefined) headers["Idempotency-Key"] = spec.requestId;
     let body: string | Uint8Array | undefined;
     if (spec.body instanceof Uint8Array) {
