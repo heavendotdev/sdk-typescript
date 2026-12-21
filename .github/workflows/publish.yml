@@ -34,7 +34,8 @@ jobs:
         run: |
           npm install -g npm@11
           npm ci
-          npm publish
+          # Keep latest on 0.8.0 for programs that still use Computers.
+          npm publish --tag sandboxes
       - name: Tag
         env:
           VERSION: ${{ steps.version.outputs.version }}

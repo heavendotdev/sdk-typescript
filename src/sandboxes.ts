@@ -10,8 +10,8 @@ export interface SandboxOptions extends ChangeOptions {
 }
 
 export interface SandboxCreateOptions extends SandboxOptions {
-  /** Set "off" to disable outbound access or "integrations" to allow only the managed gateway. */
-  outbound?: "off" | "integrations";
+  /** Use "off", "integrations" or, on enabled nodes, "domains:github.com,*.example.org" for HTTP and HTTPS. */
+  outbound?: "off" | "integrations" | `domains:${string}`;
   idleSeconds?: number;
   onIdle?: "memory" | "files";
   /** Boot from this named disk. Omit size, nested, outbound and template. */
@@ -68,7 +68,15 @@ export interface SandboxStatus {
   enqueued?: number;
   expires?: number;
   deadline?: number;
-  usage?: { rate: number; held: number; charged: number; elapsed: number };
+  usage?: {
+    /** Microdollars per second, rounded up when rate_nanos is present. */
+    rate: number;
+    /** Exact billionths of a dollar per second when present. */
+    rate_nanos?: number;
+    held: number;
+    charged: number;
+    elapsed: number;
+  };
 }
 
 /** What a lifecycle change must finish as for its wait to succeed. */
@@ -76,7 +84,7 @@ export type SandboxGoal = "running" | "stopped" | "suspended" | "destroyed";
 
 export interface SandboxProject {
   selected: string;
-  project: { id: string; name: string; role: string; cap: number };
+  project: { id: string; name: string; role: string; cap: number | null };
   actions: string[];
 }
 
@@ -107,7 +115,7 @@ export interface SandboxStorage {
 }
 
 export interface SandboxWallet {
-  cap: number;
+  cap: number | null;
   funded: number;
   held: number;
   spent: number;
@@ -167,9 +175,9 @@ function ticketPath(ticket: string, ...rest: string[]): string {
   return [TICKETS, segment(ticket, "ticket"), ...rest].join("/");
 }
 
-async function get<T>(client: Heaven, path: string, query: Fields, signal?: AbortSignal, operationId?: string): Promise<T> {
+async function get<T>(client: Heaven, path: string, query: Fields, signal?: AbortSignal, operationId?: string, waitMs?: number): Promise<T> {
   try {
-    return (await client.request<T>({ method: "GET", path, query, signal })).data;
+    return (await client.request<T>({ method: "GET", path, query, signal, waitMs })).data;
   } catch (err) {
     if (err instanceof HeavenError && !err.operationId && operationId) {
       throw new HeavenError(err.kind, err.message, { ...err, operationId, cause: err });
@@ -229,13 +237,49 @@ function shortfall(goal: SandboxGoal, status: SandboxStatus): string | undefined
   return `The ${goal === "stopped" ? "stop" : "suspend"} finished with ${got}, not "${kept}".`;
 }
 
-async function pause(signal: AbortSignal): Promise<void> {
+/** A wait the server does not hold reads this often, in milliseconds. */
+const POLL_MS = 250;
+/** The longest the API holds a reply (`wait_seconds`). */
+const MAX_HOLD_SECONDS = 20;
+// What a server that predates held replies answers to wait_seconds, before
+// doing anything else. It names no field, so it means wait_seconds only on a
+// request whose other fields the SDK chose itself.
+const OLD_SERVER = "Check the field names and types for this request in /docs/reference/endpoints.";
+const unheld = new WeakSet<Heaven>();
+// Some servers hold commands and reads but predate held deletes.
+const OLD_DELETE = "Only project goes in the query for DELETE.";
+const unheldDeletes = new WeakSet<Heaven>();
+/** The client each sandbox handle sends with. */
+const clients = new WeakMap<Sandbox, Heaven>();
+
+/** Whole seconds a reply may be held and still arrive a second before the deadline. 0 polls. */
+function holdFor(client: Heaven, remainingMs: number, goal?: SandboxGoal): number {
+  if (unheld.has(client) || (goal === "destroyed" && unheldDeletes.has(client))) return 0;
+  return Math.max(0, Math.floor(Math.min(MAX_HOLD_SECONDS, (remainingMs - 1000) / 1000)));
+}
+
+/**
+ * Only the exact validation error for this request rules out any effect.
+ * Retry without wait_seconds under the same ID and poll on later waits.
+ */
+async function held<T>(client: Heaven, hold: number, call: (wait: number) => Promise<T>, refusal = OLD_SERVER): Promise<T> {
+  try {
+    return await call(hold);
+  } catch (err) {
+    if (!hold || !(err instanceof HeavenError) || err.status !== 400 || err.kind !== "invalid" || err.message !== refusal) throw err;
+  }
+  (refusal === OLD_DELETE ? unheldDeletes : unheld).add(client);
+  return call(0);
+}
+
+async function pause(signal: AbortSignal, ms = POLL_MS): Promise<void> {
   signal.throwIfAborted();
+  if (ms <= 0) return;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", stop);
       resolve();
-    }, 250);
+    }, ms);
     function stop() {
       clearTimeout(timer);
       reject(signal.reason);
@@ -244,21 +288,30 @@ async function pause(signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Read until `waiting` is false. When `holds` says the server will hold the
+ * next read, it goes at once, but no sooner than a poll after the read
+ * before it, which started at `last`.
+ */
 async function poll<T extends Sandbox | SandboxJob>(
   current: T,
   options: SandboxOptions,
-  read: (signal: AbortSignal) => Promise<T>,
+  read: (signal: AbortSignal, remainingMs: number) => Promise<T>,
   waiting: (item: T) => boolean = item => item.pending,
+  holds: (remainingMs: number) => boolean = () => false,
+  last = -Infinity,
 ): Promise<T> {
   if (!waiting(current)) return current;
   const { timeoutMs = 60_000, signal: caller } = options;
   if (timeoutMs <= 0) throw new SandboxTimeout(current);
+  const end = performance.now() + timeoutMs;
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
   try {
     while (waiting(current)) {
-      await pause(signal);
-      current = await read(signal);
+      await pause(signal, holds(end - performance.now()) ? POLL_MS - (performance.now() - last) : POLL_MS);
+      last = performance.now();
+      current = await read(signal, end - last);
     }
     return current;
   } catch (err) {
@@ -415,6 +468,7 @@ export class Sandbox {
 
   constructor(client: Heaven, status: SandboxStatus, goal?: SandboxGoal) {
     this.#client = client;
+    clients.set(this, client);
     this.#goal = goal;
     this.status = status;
     this.id = status.sandbox;
@@ -424,25 +478,32 @@ export class Sandbox {
   }
 
   /**
-   * Poll the ticket, leaving the server operation alone on timeout or abort.
-   * A change that finished otherwise than asked throws {@link SandboxFailed}.
+   * Read the ticket until it settles, holding each read for up to 20 seconds.
+   * A timeout or abort leaves the operation running. A change that finished
+   * otherwise than asked throws {@link SandboxFailed}.
    */
-  async wait(options: SandboxOptions = {}): Promise<Sandbox> {
-    const box = await poll<Sandbox>(this, options, async (signal) =>
-      new Sandbox(this.#client, await get(this.#client, ticketPath(this.ticket), {}, signal, this.ticket), this.#goal));
+  wait(options: SandboxOptions = {}): Promise<Sandbox> {
+    return this.#wait(options, -Infinity);
+  }
+
+  async #wait(options: SandboxOptions, last: number): Promise<Sandbox> {
+    const hold = (ms: number) => holdFor(this.#client, ms, this.#goal);
+    const read = async (signal: AbortSignal, ms: number) => {
+      const path = ticketPath(this.ticket);
+      const status = await held(this.#client, hold(ms), wait =>
+        get<SandboxStatus>(this.#client, path, wait ? { wait_seconds: wait } : {}, signal, this.ticket, wait * 1000));
+      return new Sandbox(this.#client, status, this.#goal);
+    };
+    const box = await poll<Sandbox>(this, options, read, item => item.pending, ms => hold(ms) > 0, last);
     const failed = this.#goal && shortfall(this.#goal, box.status);
     if (failed) throw new SandboxFailed(failed, box, this.ticket);
     return box;
   }
 
-  async #accepted(data: SandboxStatus, goal: SandboxGoal, options: SandboxOptions): Promise<Sandbox> {
-    const box = new Sandbox(this.#client, data, goal);
-    return options.wait === false ? box : box.wait(options);
-  }
-
   async #change(action: string, body: Fields, goal: SandboxGoal, options: SandboxOptions): Promise<Sandbox> {
     const data = await send<SandboxStatus>(this.#client, "POST", sandboxPath(this.id, action), body, options);
-    return this.#accepted(data, goal, options);
+    const box = new Sandbox(this.#client, data, goal);
+    return options.wait === false ? box : box.wait(options);
   }
 
   /** Cancel this ticket while it is still queued. */
@@ -450,38 +511,55 @@ export class Sandbox {
     return new Sandbox(this.#client, await send(this.#client, "POST", ticketPath(this.ticket, "cancel"), {}, options));
   }
 
-  /** Wait for this save ticket to have a verified backup. Defaults to five minutes. */
+  /** Poll this ticket for a durable checkpoint. Reading status never starts an upload. */
   async waitDurable(options: CallOptions & { timeoutMs?: number } = {}): Promise<Sandbox> {
-    const { timeoutMs = 300_000, signal } = options;
+    return this.#waitForSave(options.timeoutMs ?? 300_000, options.signal, true);
+  }
+
+  async #waitForSave(timeoutMs: number, signal: AbortSignal | undefined, requireArchive: boolean): Promise<Sandbox> {
     if (!this.ticket || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new RangeError("a save ticket and finite non-negative timeout are required");
     }
-    const saved = await poll<Sandbox>(this, { timeoutMs, signal }, async signal =>
-      new Sandbox(this.#client, await get(this.#client, ticketPath(this.ticket), {}, signal, this.ticket), this.#goal),
-      box => {
-        if (box.id !== this.id || box.ticket !== this.ticket) {
-          throw new SandboxFailed("The save ticket changed while waiting for a backup", box, this.ticket);
-        }
-        if (box.pending) return true;
-        const { outcome, persistence, checkpoint } = box.status;
-        if (outcome !== "suspended" || (persistence !== "files" && persistence !== "memory") ||
-            (checkpoint !== "local" && checkpoint !== "durable")) {
-          throw new SandboxFailed(`Cannot use checkpoint ${checkpoint} for ticket ${this.ticket}`, box, this.ticket);
-        }
-        return checkpoint === "local";
-      });
-    const failed = this.#goal && shortfall(this.#goal, saved.status);
-    if (failed) throw new SandboxFailed(failed, saved, this.ticket);
-    return saved;
+    const waiting = (box: Sandbox) => {
+      if (box.id !== this.id || box.ticket !== this.ticket) {
+        throw new SandboxFailed("The save ticket changed while waiting for the save", box, this.ticket);
+      }
+      if (box.pending) return true;
+      const { outcome, persistence, checkpoint } = box.status;
+      const failed = this.#goal && shortfall(this.#goal, box.status);
+      if (failed || outcome !== "suspended" || (persistence !== "files" && persistence !== "memory") ||
+          (checkpoint !== "local" && checkpoint !== "durable")) {
+        throw new SandboxFailed(failed || `Cannot use checkpoint ${checkpoint} for ticket ${this.ticket}`, box, this.ticket);
+      }
+      return requireArchive && checkpoint === "local";
+    };
+    return poll<Sandbox>(this, { timeoutMs, signal }, async signal =>
+      new Sandbox(this.#client, await get(this.#client, ticketPath(this.ticket), {}, signal, this.ticket), this.#goal), waiting);
   }
 
-  /** Name this disk save, including any saved credentials. Optionally wait for verification. */
+  /** Name this disk, including saved credentials. With waitForDurable, wait for a pending
+   * stop or pause first. The snapshot request itself starts any upload it needs. */
   async snapshot(name: string, options: ChangeOptions & { waitForDurable?: boolean; timeoutMs?: number } = {}): Promise<SandboxSnapshot> {
-    const source = options.waitForDurable ? await this.waitDurable(options) : this;
-    const data = await send<SnapshotResponse>(this.#client, "POST", sandboxPath(this.id, "snapshots"), {
-      snapshot: name, source_ticket: source.ticket || undefined,
-    }, options);
-    return snapshotReceipt(data);
+    const { requestId = newRequestId(), timeoutMs = 300_000, signal: caller } = options;
+    if (timeoutMs <= 0) throw new SandboxTimeout(this);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+    try {
+      const source = options.waitForDurable ? await this.#waitForSave(timeoutMs, signal, false) : this;
+      const path = sandboxPath(this.id, "snapshots");
+      const body = { snapshot: name, source_ticket: source.ticket || undefined };
+      for (;;) {
+        try {
+          return snapshotReceipt(await send<SnapshotResponse>(this.#client, "POST", path, body, { requestId, signal }));
+        } catch (err) {
+          if (!(err instanceof HeavenError) || err.status !== 409 || err.kind !== "snapshot_uploading") throw err;
+          await pause(signal, Math.min(timeoutMs, Math.max(1, err.retryAfter ?? 1) * 1000));
+        }
+      }
+    } catch (err) {
+      if (timeout.aborted && !caller?.aborted) throw new SandboxTimeout(this);
+      throw err;
+    }
   }
 
   /** Start an independent copy of this stopped disk, including saved credentials. */
@@ -517,8 +595,17 @@ export class Sandbox {
 
   /** Permanently delete this sandbox. */
   async delete(options: SandboxOptions = {}): Promise<Sandbox> {
-    const data = await send<SandboxStatus>(this.#client, "DELETE", sandboxPath(this.id), undefined, options);
-    return this.#accepted(data, "destroyed", options);
+    const { timeoutMs = 60_000, signal, requestId = newRequestId() } = options;
+    const path = sandboxPath(this.id);
+    const hold = options.wait === false ? 0 : holdFor(this.#client, timeoutMs, "destroyed");
+    const sent = performance.now();
+    const answer = await held(this.#client, hold, wait => this.#client.request<SandboxStatus>({
+      method: "DELETE", path, signal, requestId, waitMs: wait * 1000,
+      query: wait ? { wait_seconds: wait } : {},
+    }), OLD_DELETE);
+    const box = new Sandbox(this.#client, answer.data, "destroyed");
+    if (options.wait === false) return box;
+    return box.#wait({ ...options, timeoutMs: Math.floor(timeoutMs - (performance.now() - sent)) }, sent);
   }
 
   /** The same as {@link Sandbox.delete}. */
@@ -526,18 +613,32 @@ export class Sandbox {
     return this.delete(options);
   }
 
-  /** Run a command. Its job ID is also the request ID for an exact retry. */
+  /**
+   * Run a command. Its job ID is also the request ID for an exact retry.
+   * Unless `wait` is false, the reply is held until the command ends, for
+   * up to 20 seconds and a second short of `timeoutMs`, and the rest of the
+   * wait reads by job ID within the same `timeoutMs`.
+   */
   async exec(command: string, options: SandboxOptions = {}): Promise<SandboxJob> {
     const job = options.requestId ?? newRequestId();
     segment(job, "job");
-    const data = await send<JobData>(this.#client, "POST", sandboxPath(this.id, "exec"), { command, job }, { ...options, requestId: job });
-    const result = new SandboxJob(this, data);
-    return options.wait === false ? result : result.wait(options);
+    const { timeoutMs = 60_000, signal } = options;
+    const sent = performance.now();
+    const path = sandboxPath(this.id, "exec");
+    const hold = options.wait === false ? 0 : holdFor(this.#client, timeoutMs);
+    const answer = await held(this.#client, hold, wait => this.#client.request<JobData>({
+      method: "POST", path, signal, requestId: job, waitMs: wait * 1000,
+      body: wait ? { command, job, wait_seconds: wait } : { command, job },
+    }));
+    const result = new SandboxJob(this, answer.data);
+    if (options.wait === false) return result;
+    // AbortSignal.timeout takes whole milliseconds.
+    return waitJob(result, { ...options, timeoutMs: Math.floor(timeoutMs - (performance.now() - sent)) }, sent);
   }
 
   /** Read an existing command without running it again. */
   async result(job: string, options: CallOptions = {}): Promise<SandboxJob> {
-    return new SandboxJob(this, await get(this.#client, sandboxPath(this.id, "jobs", segment(job, "job")), {}, options.signal, job));
+    return readJob(this, job, options.signal, 0);
   }
 
   /** Read a chunk of output. Continue at `next` while `pending`. */
@@ -639,10 +740,32 @@ export class SandboxJob {
     }
   }
 
-  /** Wait for the job. Nonzero exits are returned in `exitCode`. */
-  async wait(options: SandboxOptions = {}): Promise<SandboxJob> {
-    const job = await poll<SandboxJob>(this, options, (signal) => this.sandbox.result(this.job, { signal }));
-    if (job.exitCode == null) throw new HeavenError("sandbox_failed", "Job ended without an exit code.", { operationId: this.job });
-    return job;
+  /**
+   * Wait for the job. Nonzero exits are returned in `exitCode`. Each read
+   * is held until the command ends, or polled every 250 ms when the time
+   * left or the server does not allow holding it. Aborting ends the wait at
+   * once and leaves the command running.
+   */
+  wait(options: SandboxOptions = {}): Promise<SandboxJob> {
+    return waitJob(this, options, -Infinity);
   }
+}
+
+/** Read a command, held up to `hold` seconds until it ends. */
+function readJob(box: Sandbox, job: string, signal: AbortSignal | undefined, hold: number): Promise<SandboxJob> {
+  const client = clients.get(box)!;
+  const path = sandboxPath(box.id, "jobs", segment(job, "job"));
+  return held(client, hold, async wait =>
+    new SandboxJob(box, await get(client, path, wait ? { wait_seconds: wait } : {}, signal, job, wait * 1000)));
+}
+
+/** Wait for a job whose last request started at `last`. */
+async function waitJob(current: SandboxJob, options: SandboxOptions, last: number): Promise<SandboxJob> {
+  const box = current.sandbox;
+  const client = clients.get(box)!;
+  const job = await poll<SandboxJob>(current, options,
+    (signal, remainingMs) => readJob(box, current.job, signal, holdFor(client, remainingMs)),
+    item => item.pending, remainingMs => holdFor(client, remainingMs) > 0, last);
+  if (job.exitCode == null) throw new HeavenError("sandbox_failed", "Job ended without an exit code.", { operationId: current.job });
+  return job;
 }

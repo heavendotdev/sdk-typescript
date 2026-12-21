@@ -27,14 +27,18 @@ export type ErrorKind =
   | "insufficient_credit"
   | "method"
   | "too_large"
+  | "snapshot_uploading"
+  | "sandbox_busy"
+  | "sandbox_not_running"
+  | "file_refused"
   | "sandbox_failed"
   | "unavailable";
 
-/** A command the message tells the reader to run, such as `pool start web`. */
+/** A command the message tells the reader to run, such as `sandbox start web`. */
 export interface ErrorAction {
-  /** The command's catalog name, such as `pool start`. */
+  /** The command's catalog name, such as `sandbox start`. */
   command: string;
-  /** The command as the message quotes it, such as `pool start web`. */
+  /** The command as the message quotes it, such as `sandbox start web`. */
   line: string;
 }
 
@@ -70,7 +74,7 @@ export class HeavenError extends Error {
   readonly url: string | undefined;
   /** The command the message suggests, for a program that offers its own control for it. */
   readonly action: ErrorAction | undefined;
-  /** Seconds to wait before sending again, for `rate_limited`, `busy` and an `over_capacity` for a server with no room. */
+  /** Seconds to wait before sending again, for `rate_limited`, `busy` and an `over_capacity` for a node with no room. */
   readonly retryAfter: number | undefined;
   /** The error object exactly as Heaven sent it, when it sent one. */
   readonly error: ServerError | undefined;

@@ -1,26 +1,9 @@
 import { HeavenError, type ErrorKind, type ServerError } from "./errors.ts";
 import { projectLogin } from "./login.ts";
 import { Sandboxes } from "./sandboxes.ts";
-import { Files } from "./files.ts";
-import { ExecStream, STREAM_TIMEOUT_MS } from "./stream.ts";
-import type {
-  CommandEntry,
-  ComputerList,
-  ComputerListEntry,
-  ComputerState,
-  CreateResult,
-  ExecResult,
-  InspectResult,
-  Operation,
-  OperationGroup,
-  OperationResult,
-  OperationView,
-  RemovalResults,
-} from "./types.ts";
 
-// Project sandboxes and the legacy Computer command API share this HTTP client.
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.11.0";
 
 /** A command's fields: strings, numbers, switches, lists and objects, as docs/COMMAND_REFERENCE.md names them. */
 export type Fields = Record<string, unknown>;
@@ -80,7 +63,7 @@ export interface Answer<T = unknown> {
 /** A raw request to a /v1 endpoint. */
 export interface RequestSpec extends CallOptions {
   method: "GET" | "POST" | "DELETE";
-  /** Such as `/v1/computer/`. */
+  /** Such as `/v1/sandboxes`. */
   path: string;
   /** Query fields; a list repeats its field. */
   query?: Fields;
@@ -92,88 +75,13 @@ export interface RequestSpec extends CallOptions {
   waitMs?: number;
 }
 
-/** `view`'s filters. */
-export interface ListFilter {
-  pool?: string;
-  tag?: string;
-  /** A case-insensitive glob over names. */
-  pattern?: string;
-  /** Any of these states. */
-  states?: ComputerState[];
-  /** Only Computers shared with you. */
-  shared?: boolean;
-  organization?: string;
-  /** A page of at most this many, by name. */
-  limit?: number;
-  /** The `next` of the previous page. */
-  after?: string;
-}
-
-/** `create`'s fields (docs/COMMAND_REFERENCE.md, `create`). */
-export interface CreateFields {
-  name?: string;
-  /** Several Computers alike, one per name. */
-  names?: string[];
-  /** Several Computers alike with generated names. */
-  count?: number | string;
-  pool?: string;
-  organization?: string;
-  image?: string;
-  template?: string;
-  setup_script?: string;
-  env?: string[];
-  tags?: string[];
-  comment?: string;
-  cpu?: number | string;
-  memory?: string;
-  disk?: string;
-  domain?: string;
-  /** Start from an existing Computer's disk, or one of its snapshots. */
-  copy?: { computer: string; snapshot?: string };
-  /** Preview what would be made, and whether it fits. */
-  dry_run?: boolean;
-  /** Answer once the create finishes: `true` for up to 10 minutes, or a duration such as `2m`. */
-  wait?: boolean | string;
-  [field: string]: unknown;
-}
-
-/** Options of a Computer power change. */
-export interface PowerOptions extends ChangeOptions {
-  /** Answer once it finishes: `true` for up to 10 minutes, or a duration such as `2m`. */
-  wait?: boolean | string;
-}
-
-/** Options of {@link Operations.wait}. */
-export interface WaitOptions extends CallOptions {
-  /** How long to wait in all, in milliseconds. Default 10 minutes. */
-  timeoutMs?: number;
-}
-
-/** Options of {@link Heaven.exec}. */
-export interface ExecOptions extends CallOptions {
-  /** The command's standard input. Up to 1 MiB goes in the JSON body; more is streamed as the request body. */
-  stdin?: string | Uint8Array;
-}
-
-/** Options of {@link Heaven.execStream}. */
-export interface ExecStreamOptions extends ExecOptions {
-  /** How long the whole stream may take, in milliseconds, apart from `timeoutMs` for other requests. Default 61 minutes: the lobby stops a streamed command after an hour. */
-  timeoutMs?: number;
-}
-
 const MAX_WAIT_MS = 10 * 60_000;
-const STDIN_IN_JSON = 1 << 20;
 const RESEND_AFTER_MS = 1000;
 
 export class Heaven {
   readonly baseUrl: string;
   /** Create a Linux sandbox or reconnect to one. */
   readonly sandboxes: Sandboxes;
-  /** Computers in legacy pools. */
-  readonly computers: Computers;
-  readonly operations: Operations;
-  /** Files in a Computer: upload and download. */
-  readonly files: Files;
   readonly #apiKey: string | undefined;
   readonly #readLogin?: () => ReturnType<typeof projectLogin>;
   #login?: ReturnType<typeof projectLogin>;
@@ -183,7 +91,6 @@ export class Heaven {
   readonly #fetch: typeof fetch;
   readonly #userAgent: string;
   readonly #origin: string;
-  readonly #catalog = new Map<string, Promise<CommandEntry>>();
 
   constructor(options: HeavenOptions = {}) {
     const proc = (globalThis as { process?: { env?: Record<string, string | undefined>; platform?: string } }).process;
@@ -202,9 +109,6 @@ export class Heaven {
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#userAgent = options.userAgent ?? `heaven-typescript/${VERSION}`;
     this.sandboxes = new Sandboxes(this);
-    this.computers = new Computers(this);
-    this.operations = new Operations(this);
-    this.files = new Files(this, this.#retries, this.#timeoutMs);
   }
 
   /**
@@ -297,247 +201,8 @@ export class Heaven {
     return headers;
   }
 
-  /**
-   * Runs any command by its catalog name, such as `pool view` or
-   * `snapshot create`, with its fields as docs/COMMAND_REFERENCE.md names
-   * them. The route comes from the catalog (`command view`), read once per
-   * command. A command that takes a request ID gets one, `requestId` or
-   * one made here; a `requestId` given for a command that takes none is
-   * refused here, before anything is sent.
-   */
-  async command<T = unknown>(name: string, fields: Fields = {}, options: ChangeOptions = {}): Promise<Answer<T>> {
-    const entry = await this.describe(name, options);
-    const route = entry.route;
-    if (!route) throw new HeavenError("invalid", `${entry.name} is not served over HTTPS; run it over SSH.`);
-    if (!route.path.startsWith("/v1/")) throw new HeavenError("invalid", `The catalog routes ${entry.name} to ${JSON.stringify(route.path)}, not a /v1 path; nothing was sent.`);
-    // Whether it takes a request ID is the lobby's rule: its --request-id
-    // flag. That is not always its retry class (`pool delete` and
-    // `transfer` take one and are `reconcile`).
-    const takesRequestId = entry.flags ? entry.flags.some((f) => f.name === "request-id") : entry.retry === "request-id";
-    if (options.requestId !== undefined && !takesRequestId) {
-      throw new HeavenError("invalid", `${entry.name} takes no request ID; nothing was sent. See docs/API.md, "Retries", for how to repeat it safely.`);
-    }
-    const requestId = options.requestId ?? (takesRequestId ? newRequestId() : undefined);
-    const waitMs = waitBudget(fields);
-    if (route.method === "GET") {
-      const query = route.view ? { ...fields, view: route.view } : fields;
-      return this.request<T>({ method: "GET", path: route.path, query, requestId, waitMs, signal: options.signal });
-    }
-    const body = route.action ? { ...fields, action: route.action } : fields;
-    return this.request<T>({ method: "POST", path: route.path, body, requestId, waitMs, signal: options.signal });
-  }
-
-  /** A command's catalog entry: its route, fields and how it is retried. Read once per command and kept. */
-  describe(name: string, options: CallOptions = {}): Promise<CommandEntry> {
-    let entry = this.#catalog.get(name);
-    if (!entry) {
-      entry = this.request<{ commands: CommandEntry[] | null }>({ method: "GET", path: "/v1/command/", query: { command: name }, signal: options.signal }).then((a) => {
-        const found = a.data.commands?.find((c) => c.name === name) ?? a.data.commands?.[0];
-        if (!found) throw new HeavenError("not_found", `No command ${name}.`);
-        return found;
-      });
-      this.#catalog.set(name, entry);
-      entry.catch(() => this.#catalog.delete(name));
-    }
-    return entry;
-  }
-
-  /**
-   * Runs one shell command inside a Computer and answers its output and
-   * exit status, within 30 seconds and 1 MiB of output. It is never sent
-   * again by itself: an answer lost on the way is `unknown`, and only
-   * the Computer can say whether it ran. A command meant to outlast the
-   * request starts itself in the background (`nohup CMD >LOG 2>&1 &`).
-   */
-  async exec(computer: string, command: string, options: ExecOptions = {}): Promise<ExecResult> {
-    const { data } = await this.request<{ output?: string; exit_code: number }>(execSpec(computer, command, options));
-    const output = fromBase64(data.output ?? "");
-    return { output, exitCode: data.exit_code, text: () => new TextDecoder().decode(output) };
-  }
-
-  /**
-   * Runs one shell command inside a Computer and answers its output as it
-   * is written, standard output and standard error apart, for up to the
-   * lobby's hour:
-   *
-   * ```ts
-   * const run = await heaven.execStream("blog", "make test");
-   * for await (const { stream, data } of run) process[stream].write(data);
-   * console.log("exit", run.exitCode);
-   * ```
-   *
-   * A refusal before the command starts throws its {@link HeavenError}
-   * here. Once the stream has begun, one that ends without an exit status
-   * fails the loop with an {@link ExecStreamError}. It is sent once and
-   * never again. Leaving the loop early, `cancel()` or `signal` ends the
-   * request, which stops the command.
-   */
-  async execStream(computer: string, command: string, options: ExecStreamOptions = {}): Promise<ExecStream> {
-    const spec = execSpec(computer, command, options);
-    const url = this.#url(spec.path, spec.query);
-    const headers: Record<string, string> = { ...this.#headers(), Accept: "application/x-ndjson" };
-    const raw = spec.body instanceof Uint8Array;
-    headers["Content-Type"] = raw ? "application/octet-stream" : "application/json";
-    const body = raw ? (spec.body as Uint8Array) : JSON.stringify(spec.body);
-    const timeoutMs = options.timeoutMs ?? STREAM_TIMEOUT_MS;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const stop = new AbortController();
-    const signal = AbortSignal.any(options.signal ? [stop.signal, timeout, options.signal] : [stop.signal, timeout]);
-    let response: Response;
-    try {
-      response = await this.#fetch(url, { method: "POST", headers, body: body as BodyInit, signal, redirect: "error" });
-    } catch (cause) {
-      if (options.signal?.aborted) throw options.signal.reason;
-      throw lost(spec, timeout.aborted, cause);
-    }
-    const type = (response.headers.get("Content-Type") ?? "").split(";")[0]!.trim().toLowerCase();
-    if (response.status === 200 && type === "application/x-ndjson") return new ExecStream(response, stop, timeout, timeoutMs, options.signal);
-    try {
-      await answer(response, spec);
-    } catch (cause) {
-      if (cause instanceof HeavenError) throw cause;
-      if (options.signal?.aborted) throw options.signal.reason;
-      throw lost(spec, timeout.aborted, cause);
-    }
-    throw new HeavenError("unknown", `Heaven answered without a stream (HTTP ${response.status}). The command may have run: check inside the Computer before running it again.`, {
-      status: response.status,
-      requestId: response.headers.get("Heaven-Request-Id") ?? undefined,
-    });
-  }
 }
 
-/** Computers: list, read, create, delete, start, stop and restart. */
-export class Computers {
-  readonly #heaven: Heaven;
-  constructor(heaven: Heaven) {
-    this.#heaven = heaven;
-  }
-
-  /** Computers you can reach, narrowed by `filter`; with `limit`, one page of them. */
-  async list(filter: ListFilter = {}, options: CallOptions = {}): Promise<ComputerList> {
-    const { states, ...rest } = filter;
-    const query: Fields = { ...rest, states };
-    return (await this.#heaven.request<ComputerList>({ method: "GET", path: "/v1/computer/", query, signal: options.signal })).data;
-  }
-
-  /** Every Computer that matches `filter`, read a page at a time. */
-  async *each(filter: Omit<ListFilter, "after"> = {}, options: CallOptions = {}): AsyncGenerator<ComputerListEntry> {
-    let after: string | undefined;
-    do {
-      const page = await this.list({ limit: 500, ...filter, after }, options);
-      yield* page.computers ?? [];
-      after = page.next;
-    } while (after);
-  }
-
-  /** One Computer by name or ID: its state, recent operations and the parts you may read. */
-  async view(computer: string, options: CallOptions & { organization?: string } = {}): Promise<InspectResult> {
-    const query = { computer, organization: options.organization };
-    return (await this.#heaven.request<InspectResult>({ method: "GET", path: "/v1/computer/", query, signal: options.signal })).data;
-  }
-
-  /**
-   * Creates a Computer, or several with `names` or `count`. Answers once
-   * the create is accepted (or finished, with `wait`); follow its
-   * operation with `heaven.operations.wait`.
-   */
-  async create(fields: CreateFields = {}, options: ChangeOptions = {}): Promise<CreateResult> {
-    // The API takes these numbers as strings, as they are typed.
-    const body: Fields = { ...fields };
-    for (const name of ["count", "cpu"]) if (typeof body[name] === "number") body[name] = String(body[name]);
-    return (await this.#change<CreateResult>("/v1/computer/create", body, options)).data;
-  }
-
-  /** Deletes Computers with their disks and snapshots, without asking. */
-  async delete(computers: string | string[], options: ChangeOptions = {}): Promise<RemovalResults> {
-    const body = { computers: Array.isArray(computers) ? computers : [computers] };
-    return (await this.#change<RemovalResults>("/v1/computer/delete", body, options)).data;
-  }
-
-  /** Boots a stopped Computer. */
-  start(computer: string, options: PowerOptions = {}): Promise<OperationResult> {
-    return this.#power("start", computer, options);
-  }
-
-  /** Shuts a Computer down, keeping its disk. */
-  stop(computer: string, options: PowerOptions = {}): Promise<OperationResult> {
-    return this.#power("stop", computer, options);
-  }
-
-  /** Restarts a Computer. */
-  restart(computer: string, options: PowerOptions = {}): Promise<OperationResult> {
-    return this.#power("restart", computer, options);
-  }
-
-  async #power(action: string, computer: string, options: PowerOptions): Promise<OperationResult> {
-    const body: Fields = { computer, action, wait: options.wait };
-    return (await this.#change<OperationResult>("/v1/computer/modify", body, options)).data;
-  }
-
-  #change<T>(path: string, fields: Fields, options: ChangeOptions): Promise<Answer<T>> {
-    const body = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
-    return this.#heaven.request<T>({
-      method: "POST",
-      path,
-      body,
-      requestId: options.requestId ?? newRequestId(),
-      waitMs: waitBudget(body),
-      signal: options.signal,
-    });
-  }
-}
-
-/** Operations: what an accepted change is doing. */
-export class Operations {
-  readonly #heaven: Heaven;
-  constructor(heaven: Heaven) {
-    this.#heaven = heaven;
-  }
-
-  /** An operation or operation group as it is now, also after its Computer is gone. */
-  async view(operation: string, options: CallOptions = {}): Promise<Operation | OperationGroup> {
-    const query = { operation };
-    return (await this.#heaven.request<OperationView>({ method: "GET", path: "/v1/operation/", query, signal: options.signal })).data.operation;
-  }
-
-  /**
-   * Waits for an operation to finish, with Heaven holding each read until
-   * it does (at most 10 minutes a read), and answers it. Past `timeoutMs`
-   * it answers the operation as it then is, still `accepted`: not finished
-   * yet, never failed. Check `state`.
-   */
-  async wait(operation: string, options: WaitOptions = {}): Promise<Operation | OperationGroup> {
-    const deadline = Date.now() + (options.timeoutMs ?? MAX_WAIT_MS);
-    for (;;) {
-      const remaining = deadline - Date.now();
-      const left = Math.min(remaining, MAX_WAIT_MS);
-      const query = left >= 1000 ? { operation, wait: true, timeout: `${Math.floor(left / 1000)}s` } : { operation };
-      let op: Operation | OperationGroup;
-      try {
-        const answer = await this.#heaven.request<OperationView>({ method: "GET", path: "/v1/operation/", query, waitMs: Math.max(left, 0), signal: options.signal });
-        op = answer.data.operation;
-      } catch (err) {
-        // An expired server wait returns unknown. Groups can omit operation_id.
-        if (!("wait" in query) || !(err instanceof HeavenError) || err.status !== 503 || err.error?.kind !== "unknown" || (err.operationId && err.operationId !== operation)) throw err;
-        op = await this.view(operation, options);
-        if (remaining <= MAX_WAIT_MS) return op;
-      }
-      if (op.state !== "accepted" || Date.now() >= deadline - 1000) return op;
-    }
-  }
-}
-
-// exec's request: up to 1 MiB of input in the JSON body, more as the
-// request body with the fields in the query.
-function execSpec(computer: string, command: string, options: ExecOptions): RequestSpec {
-  const stdin = typeof options.stdin === "string" ? new TextEncoder().encode(options.stdin) : options.stdin;
-  return stdin && stdin.length > STDIN_IN_JSON
-    ? { method: "POST", path: "/v1/computer/exec", query: { computer, command }, body: stdin, signal: options.signal }
-    : { method: "POST", path: "/v1/computer/exec", body: stdin ? { computer, command, stdin: toBase64(stdin) } : { computer, command }, signal: options.signal };
-}
-
-// The origin of a base URL the key may be sent to: HTTPS, or HTTP to a
-// loopback address.
 function checkedOrigin(baseUrl: string): string {
   let url: URL;
   try {

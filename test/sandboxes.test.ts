@@ -9,6 +9,40 @@ const closed = { ...running, phase: "closed", outcome: "destroyed" };
 const stopped = { ...running, phase: "closed", outcome: "suspended", persistence: "files" };
 const suspended = { ...stopped, persistence: "memory" };
 
+test("status keeps an optional exact compute rate", async (t) => {
+  const usage = { rate: 5, held: 270, charged: 0, elapsed: 0, rate_nanos: 4500 };
+  const { heaven, close } = await serve(() => ({ json: { ...running, usage } }));
+  t.after(close);
+  const box = await heaven.sandboxes.connect("s");
+  assert.equal(box.status.usage?.rate, 5);
+  assert.equal(box.status.usage?.rate_nanos, 4500);
+});
+
+test("snapshot retries the same change only while its upload is pending", async (t) => {
+  const uploading = { status: 409, json: { code: "snapshot_uploading", error: "uploading" }, headers: { "Retry-After": "1" } };
+  const replies: Reply[] = [
+    { json: { ...suspended, checkpoint: "local" } }, uploading,
+    { json: { snapshots: [{ snapshot: "base", phase: "ready" }] } },
+    { status: 409, json: { code: "conflict", error: "stale" } }, { ...uploading, status: 403 }, uploading,
+  ];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const source = await heaven.sandboxes.connect("s");
+  assert.equal((await source.snapshot("base")).phase, "ready");
+  const key = seen[1]?.headers["idempotency-key"];
+  assert.ok(key);
+  for (const request of seen.slice(1)) {
+    assert.equal(request.url.pathname, "/v1/sandboxes/s/snapshots");
+    assert.equal(request.headers["idempotency-key"], key);
+    assert.deepEqual(request.json, { snapshot: "base", source_ticket: "t" });
+  }
+  await assert.rejects(source.snapshot("other"), { status: 409, kind: "conflict" });
+  await assert.rejects(source.snapshot("other"), { status: 403 });
+  await assert.rejects(source.snapshot("slow", { timeoutMs: 100 }), SandboxTimeout);
+  await assert.rejects(source.snapshot("cancel", { signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(seen.length, 6);
+});
+
 test("snapshots bind the save ticket, create a new sandbox and delete the name", async (t) => {
   const ready = { snapshots: [{ snapshot: "base", phase: "ready" }] };
   const replies: Reply[] = [{ json: stopped }, { json: ready }, { json: ready }, { json: running },
@@ -118,13 +152,17 @@ test("retry with the same job ID, resume by job, files, logs, private previews a
 
 test("project, wallet, storage quote, extension and generated job IDs", async (t) => {
   const storage = { json: { storage: { save: "save", quote: "price", maximum: 20, micros_per_gib_second: 0, micros_per_gib_30_days: 20_000 } } };
-  const replies: Reply[] = [{ json: { selected: "p" } }, { json: { available: 5 } }, { json: running }, storage, storage, storage,
+  const replies: Reply[] = [{ json: { selected: "p", project: { cap: 0 } } }, { json: { available: 5, cap: null } }, { json: running }, storage, storage, storage,
     "drop", { status: 202, json: { job: "j", pending: true } }];
   const { heaven, seen, close } = await serve(() => replies.shift()!);
   t.after(close);
   const api = heaven.sandboxes;
-  assert.equal((await api.project()).selected, "p");
-  assert.equal((await api.wallet()).available, 5);
+  const project = await api.project();
+  assert.equal(project.selected, "p");
+  assert.equal(project.project.cap, 0);
+  const wallet = await api.wallet();
+  assert.equal(wallet.available, 5);
+  assert.equal(wallet.cap, null);
   const box = await api.connect("s");
   assert.equal((await box.storage("save")).storage.save, "save");
   const price = (await box.quote(90)).storage;
@@ -376,6 +414,16 @@ test("runBatch bounds live sandboxes, keeps exit codes in order and deletes each
   assert.deepEqual(seen[0]!.json, { seconds: 30, snapshot: "ready" });
 });
 
+test("a sandbox's refusal keeps its code, status and Retry-After", async (t) => {
+  for (const code of ["sandbox_busy", "sandbox_not_running", "file_refused"] as const) {
+    const replies: Reply[] = [{ json: running }, { status: 409, json: { error: "refused", code }, headers: { "Retry-After": "1" } }];
+    const { heaven, close } = await serve(() => replies.shift()!);
+    t.after(close);
+    const box = await heaven.sandboxes.connect("s");
+    await assert.rejects(box.exec("cmd", { requestId: "j" }), { kind: code, status: 409, retryAfter: 1 });
+  }
+});
+
 test("runBatch cleans up errors, including a cancellation race, and stops submissions", async (t) => {
   const denied = { status: 403, json: { error: "denied", code: "forbidden" } };
   for (const replies of [
@@ -394,21 +442,39 @@ test("runBatch cleans up errors, including a cancellation race, and stops submis
   }
 });
 
-test("a prepared snapshot waits for verification on the same ticket", async (t) => {
+test("waitForDurable sends the snapshot as soon as the stop finishes locally", async (t) => {
   const replies: Reply[] = [{ json: running }, { json: { ...queued, phase: "stopping" } },
-    { json: { ...stopped, checkpoint: "local" } }, { json: { ...stopped, checkpoint: "durable" } },
+    { json: { ...stopped, checkpoint: "local" } },
+    { status: 409, json: { code: "snapshot_uploading", error: "uploading" } },
     { json: { snapshots: [{ snapshot: "ready", phase: "ready" }] } }];
   const { heaven, seen, close } = await serve(() => replies.shift()!);
   t.after(close);
   const box = await (await heaven.sandboxes.connect("s")).stop({ wait: false });
   const receipt = await box.snapshot("ready", { waitForDurable: true, requestId: "pin" });
   assert.equal(receipt.phase, "ready");
-  assert.deepEqual(seen.slice(2, 4).map(r => r.url.pathname), Array(2).fill("/v1/sandbox-tickets/t"));
-  assert.deepEqual(seen.at(-1)!.json, { snapshot: "ready", source_ticket: "t" });
-  assert.equal(seen.at(-1)!.headers["idempotency-key"], "pin");
+  assert.deepEqual(seen.slice(2).map(r => r.url.pathname), [
+    "/v1/sandbox-tickets/t", "/v1/sandboxes/s/snapshots", "/v1/sandboxes/s/snapshots",
+  ]);
+  for (const req of seen.slice(3)) {
+    assert.equal(req.method, "POST");
+    assert.deepEqual(req.json, { snapshot: "ready", source_ticket: "t" });
+    assert.equal(req.headers["idempotency-key"], "pin");
+  }
 });
 
-test("never snapshot an unverified or changed save", async (t) => {
+test("waitDurable only reads status for this ticket", async (t) => {
+  const local = { ...suspended, checkpoint: "local" };
+  const replies: Reply[] = [{ json: local }, { json: local }, { json: { ...suspended, checkpoint: "durable" } }];
+  const { heaven, seen, close } = await serve(() => replies.shift()!);
+  t.after(close);
+  const box = await heaven.sandboxes.connect("s");
+  const archived = await box.waitDurable();
+  assert.equal(await archived.waitDurable(), archived);
+  assert.deepEqual(seen.map(r => r.method), ["GET", "GET", "GET"]);
+  assert.deepEqual(seen.slice(1).map(r => r.url.pathname), ["/v1/sandbox-tickets/t", "/v1/sandbox-tickets/t"]);
+});
+
+test("stop polling an unavailable or changed save", async (t) => {
   const local = { ...suspended, checkpoint: "local" };
   for (const reply of [
     ...["blocked", "expired", "historical"].map(checkpoint => ({ ...local, checkpoint })),
@@ -418,7 +484,7 @@ test("never snapshot an unverified or changed save", async (t) => {
     t.after(close);
     const box = await heaven.sandboxes.connect("s");
     await assert.rejects(box.waitDurable({ timeoutMs: 0 }), SandboxTimeout);
-    await assert.rejects(box.snapshot("ready", { waitForDurable: true }), SandboxFailed);
+    await assert.rejects(box.waitDurable(), SandboxFailed);
     assert.deepEqual(seen.map(r => r.method), ["GET", "GET"]);
   }
 });
@@ -431,9 +497,11 @@ test("sandbox budget travels in exact microdollars",async (t) => {
   assert.deepEqual(seen[0]?.json, {seconds: 60, budget_micros: 10000});
 });
 
-test("a sandbox can restrict outbound access to integrations", async (t) => {
+test("create sends the exact outbound restriction", async (t) => {
   const { heaven, seen, close } = await serve(() => ({ json: running }));
   t.after(close);
-  await heaven.sandboxes.create({ outbound: "integrations" });
-  assert.deepEqual(seen[0]!.json, { outbound: "integrations" });
+  for (const outbound of ["off", "integrations", "domains:github.com,*.example.org"] as const) {
+    await heaven.sandboxes.create({ outbound });
+    assert.deepEqual(seen.at(-1)!.json, { outbound });
+  }
 });
