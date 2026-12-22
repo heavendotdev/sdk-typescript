@@ -22,11 +22,11 @@ test("sandbox calls honor the CLI project, while an explicit key ignores the log
   const seen: string[][] = [];
   const fetch: typeof globalThis.fetch = async (url, init) => {
     seen.push([String(url), new Headers(init?.headers).get("authorization") ?? ""]);
-    return Response.json({ sandboxes: [] });
+    return Response.json({ sandboxes: [], next_cursor: null });
   };
   const client = new Heaven({ fetch });
   assert.deepEqual(await client.sandboxes.list(), []);
-  await assert.rejects(client.request({ path: "/v1/sandboxes", method: "GET", query: { project: "other" } }), /project use/);
+  await assert.rejects(client.request({ path: "/v2/sandboxes", method: "GET", query: { project: "other" } }), /project use/);
   process.env.HEAVEN_PROJECT_ID = "other";
   await assert.rejects(new Heaven({ fetch }).sandboxes.list(), /HEAVEN_PROJECT_ID/);
   delete process.env.HEAVEN_PROJECT_ID;
@@ -39,6 +39,6 @@ test("sandbox calls honor the CLI project, while an explicit key ignores the log
   await assert.rejects(new Heaven({ fetch }).sandboxes.list(), /HEAVEN_DOMAIN/);
   process.env.HEAVEN_API_KEY = "explicit";
   await new Heaven({ fetch }).sandboxes.list();
-  const local = ["https://runtime.example/v1/sandboxes?project=" + project, "Bearer hcli_fixture"];
-  assert.deepEqual(seen, [local, local, ["https://other.example/v1/sandboxes", "Bearer explicit"]]);
+  const local = ["https://runtime.example/v2/sandboxes?limit=200&project=" + project, "Bearer hcli_fixture"];
+  assert.deepEqual(seen, [local, local, ["https://other.example/v2/sandboxes?limit=200", "Bearer explicit"]]);
 });

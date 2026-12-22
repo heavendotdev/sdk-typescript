@@ -1,53 +1,89 @@
-import { createServer, type IncomingHttpHeaders } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { TestContext } from "node:test";
 import { Heaven, type HeavenOptions } from "../src/index.ts";
 
 export interface Seen {
   method: string;
   url: URL;
-  headers: IncomingHttpHeaders;
+  headers: Headers;
   body: Buffer;
   /** The body as JSON, when it was. */
   json: any;
+  /** When it was sent, in milliseconds on the test's clock. */
+  at: number;
 }
 
 export type Reply =
-  | { status?: number; json: unknown; headers?: Record<string, string> }
-  | { status: number; text: string; headers?: Record<string, string> }
-  /** Close the connection without answering. */
+  | { status?: number; json: unknown }
+  | { status?: number; text: string }
+  /** The connection fails. */
   | "drop"
   /** Never answer. */
   | "hang";
 
-export async function serve(answer: (req: Seen, n: number) => Reply | Promise<Reply>, options: HeavenOptions = {}) {
+/** A client whose requests go to `answer`. */
+export function serve(answer: (req: Seen, n: number) => Reply | Promise<Reply>, options: HeavenOptions = {}) {
   const seen: Seen[] = [];
-  const server = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
-    const body = Buffer.concat(chunks);
-    let json: unknown;
-    try {
-      json = req.headers["content-type"] === "application/json" ? JSON.parse(body.toString()) : undefined;
-    } catch {}
-    const s: Seen = { method: req.method!, url: new URL(req.url!, "http://lobby"), headers: req.headers, body, json };
-    seen.push(s);
-    const reply = await answer(s, seen.length);
-    if (reply === "drop") return req.socket.destroy();
-    if (reply === "hang") return;
-    res.writeHead(reply.status ?? 200, { "Content-Type": "json" in reply ? "application/json" : "text/html", ...reply.headers });
-    res.end("json" in reply ? JSON.stringify(reply.json) : reply.text);
+  const heaven = new Heaven({
+    apiKey: "project-key", baseUrl: "http://localhost", ...options,
+    fetch: async (url, init) => {
+      const req = new Request(url, init);
+      const body = Buffer.from(await req.arrayBuffer());
+      const json = req.headers.get("content-type") === "application/json" ? JSON.parse(body.toString()) : undefined;
+      const request = { method: req.method, url: new URL(req.url), headers: req.headers, body, json, at: performance.now() };
+      seen.push(request);
+      if (seen.length > 100) throw new Error("the client never stops sending");
+      const reply = await answer(request, seen.length);
+      if (reply === "drop") throw new TypeError("fetch failed");
+      if (reply === "hang") {
+        const signal = init!.signal!;
+        signal.throwIfAborted();
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      }
+      return "json" in reply ? Response.json(reply.json, { status: reply.status }) : new Response(reply.text, { status: reply.status });
+    },
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  const heaven = new Heaven({ apiKey: "heaven1.test", baseUrl: `http://127.0.0.1:${port}`, ...options });
-  return {
-    heaven,
-    seen,
-    close: () => new Promise<void>((resolve) => (server.closeAllConnections(), server.close(() => resolve()))),
-  };
+  return { heaven, seen, paths: () => seen.map(r => `${r.method} ${r.url.pathname}${r.url.search}`) };
 }
 
-/** A refusal as the lobby sends it. */
-export function refusal(status: number, error: Record<string, unknown>, headers?: Record<string, string>): Reply {
-  return { status, json: { version: 1, error }, headers };
+/**
+ * A clock that only moves when the client waits, so that no test takes real
+ * time. AbortSignal.timeout uses a timer of its own, so it is replaced too.
+ */
+export function clock(t: TestContext): (ms: number) => void {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  t.mock.method(performance, "now", () => Date.now());
+  const schedule = globalThis.setTimeout;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    schedule(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+    const timer = schedule(callback, ms);
+    queueMicrotask(() => t.mock.timers.tick(ms));
+    return timer;
+  });
+  return ms => t.mock.timers.tick(ms);
+}
+
+/** A refusal as Heaven sends it. */
+export function refusal(status: number, code: string, more: Record<string, unknown> = {}): Reply {
+  return { status, json: { error: { code, message: `Refused with ${code}.`, ...more } } };
+}
+
+const status = {
+  sandbox: "s", name: "web", state: "running", reason: null, run: "r", size: "medium", nested: false, template: null, template_digest: null,
+  labels: {}, protected: false, created_at: "2026-12-21T17:20:04Z", queued_at: null, queue_expires_at: null, started_at: null,
+  stopped_at: null, stop_at: null, idle_timeout_seconds: 3600, idle_pause_at: null, cost: null,
+};
+
+export function sandbox(state: string, more: Record<string, unknown> = {}): { json: any } {
+  return { json: { ...status, state, ...more } };
+}
+
+export function job(state: string, more: Record<string, unknown> = {}): { json: any } {
+  return { json: {
+    sandbox: "s", job: "j", state, reason: null, exit_code: state === "finished" ? 0 : null, stdout: "", stderr: "", encoding: "utf-8",
+    truncated: false, stdout_bytes: 0, stderr_bytes: 0, next: "0.0", ...more,
+  } };
 }

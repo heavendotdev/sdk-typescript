@@ -38,6 +38,6 @@ export async function projectLogin(env: Env, platform: string): Promise<Login> {
     }
     return { host, token: session.token, project };
   } catch {
-    throw new HeavenError("invalid", error);
+    throw new HeavenError("invalid_request", error);
   }
 }

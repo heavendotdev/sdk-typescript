@@ -2,161 +2,202 @@
 
 Fast, reliable, and cheap sandboxes for coding agents.
 
-Run tests in a Linux VM from TypeScript. Disconnect while a job runs,
-retrieve its output by ID and [save the sandbox](https://heaven.dev/docs/saves) for later.
+Run code in a Linux VM from TypeScript. Commands keep running when you
+disconnect, and you can [save the sandbox](https://heaven.dev/docs/saves) for later.
 
 [Quickstart](https://heaven.dev/docs/getting-started) | [TypeScript guide](https://heaven.dev/docs/sdks#typescript) | [Prices](https://heaven.dev/docs/spending#prices)
 
 ## Installation
 
-For project sandboxes, run `npm install @heavendotdev/sdk@sandboxes`.
+```sh
+npm install @heavendotdev/sdk@sandboxes
+```
+
 Use an ES module on Node.js 20.3 or newer, Deno or Bun. The SDK has no
 runtime dependencies.
+
+Version 0.12 uses a new API with new names. [Upgrade from 0.11](#upgrade-from-011)
+lists them. Earlier versions keep working.
 
 This release supports project sandboxes only. For legacy Computers and
 pools, keep [version 0.8.0](https://github.com/heavendotdev/sdk-typescript/tree/v0.8.0)
 and use `HEAVEN_DOMAIN=pools.heaven.dev` with a Computer key.
 See [Moving from Heaven Computers](https://heaven.dev/docs/pools).
 
-## Project sandboxes
+## Run a command
 
-New projects draw from [prepaid workspace credit](https://heaven.dev/docs/spending).
-In project and wallet responses, `cap` is `null` when no spending cap is set.
-A cap of zero blocks new paid work.
-
-For local development in Node.js, [install the CLI](https://heaven.dev/docs/cli#install)
-and run `hvn auth login` once. The SDK uses your selected project.
+On your own computer, [install the CLI](https://heaven.dev/docs/cli#install)
+and run `hvn auth login` once. The SDK uses the project you selected.
 After `hvn project use`, restart your program.
 
 For apps, CI and other runtimes, set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys#permissions)
-with `create`, `status`, `exec`, `result` and `destroy`. A key takes precedence
-over your CLI sign-in. For another deployment, also set `HEAVEN_DOMAIN` to
-its API hostname.
-
-This [example](https://github.com/heavendotdev/sdk-typescript/blob/main/examples/usage.ts)
-creates a sandbox with a 60-second running limit. It starts `uname -s`,
-looks up the result by job ID, prints `Linux` and requests deletion on exit.
+with `create`, `status`, `exec`, `result` and `delete`. Live output also needs
+`logs`, and copying files needs `files`. A key takes precedence over your CLI
+sign-in. For another deployment, also set `HEAVEN_DOMAIN`.
 
 ```ts
 import { Heaven } from "@heavendotdev/sdk";
 
 const api = new Heaven().sandboxes;
-await api.withSandbox({ seconds: 60 }, async (box) => {
-  const job = await box.exec("uname -s", { wait: false });
-  const result = await (await box.result(job.job)).wait();
-  if (result.exitCode !== 0) throw new Error(result.text);
-  console.log(result.text.trimEnd());
+await api.withSandbox({}, async (box) => {
+  const job = await box.exec("uname -s");
+  if (job.exitCode !== 0) throw new Error(job.stderr);
+  console.log(job.stdout.trimEnd());
 });
 ```
 
-Await a single operation or use `Promise.all` for concurrency. For detached work save the ticket from `await api.create({ wait: false })` and reconnect with `await api.ticket(ticket)`. Use `timeoutMs` or an `AbortSignal` to stop waiting. A `SandboxTimeout` exposes the last snapshot as `handle`, and `await err.handle.wait()` waits again on the same ticket.
+`withSandbox` always deletes its sandbox, also when the sandbox does not
+start in time or your callback throws.
 
-### Fork a stopped sandbox
-
-Use `const child = await stopped.fork()` on the handle returned by stop. The new sandbox
-has its own disk, identity and bill. The parent stays stopped. The disk
-copy includes saved credentials. Grant `fork` and `create`, plus `status`
-to wait for the child.
-
-### Stop, suspend, start and resume
-
-`stop` keeps the sandbox's files and works on every size. `suspend` also
-keeps its memory on any non-nested size.
+## Copy files, run and stream
 
 ```ts
-const box = await api.create({ seconds: 600 });
-const stopped = await box.stop(); // persistence "files"
-const started = await stopped.start({ seconds: 600 });
-
-const saver = await api.create({ size: "small", seconds: 600 });
-const paused = await saver.suspend(); // persistence "memory"
-const resumed = await paused.resume({ size: "small", seconds: 600 });
-
-await Promise.all([started.delete(), resumed.delete()]);
+const box = await api.create();
+await box.upload("./app", "/work/app");
+const job = await box.exec("npm ci && npm test", {
+  cwd: "/work/app",
+  env: { CI: "1" },
+  onStdout: (text) => process.stdout.write(text),
+  onStderr: (text) => process.stderr.write(text),
+});
+await box.download("/work/app/coverage", "./coverage");
+await box.delete();
 ```
 
-Start and resume keep the original size, nesting mode and template version.
-For a prepared template, take `size`, `nested`, the template ID and its digest
-from the same project offer in `hvn sandbox templates --json`.
+**Commands** run in bash as root. `exec` waits until the command ends, however
+long it takes. A command that exits with an error is a normal result, so check
+`exitCode`. When the exit code does not say why a command ended,
+`job.reason.code` does, such as `out_of_memory`. `stdin` gives the command up
+to 1 MiB of input. A lost connection neither stops a command nor runs it twice.
 
-```typescript
-await api.create({ size, nested, template: id, templateDigest: digest })
+**To end a command**, start it with `wait: false` and call `await job.cancel()`.
+What is left after 10 seconds is killed, or at once with `{ force: true }`.
+`timeoutMs` and an `AbortSignal` end only the wait. The command keeps running.
+
+**Copies** take a file or a whole folder of any size, with its links and
+permissions. Files of the same name are replaced and others stay. Nothing
+changes until all of it has arrived, and a download never writes outside the
+folder you name. The result lists what was `skipped` or `changed` meanwhile.
+Copies need Node.js, Deno or Bun.
+
+## Keep a sandbox
+
+`create` waits up to 5 minutes for the sandbox to run. If it does not start
+in time, `create` deletes it and throws, so nothing can start later and
+cost money unnoticed. Set `timeoutMs` to wait for longer.
+
+```ts
+const box = await api.create({ name: "web", labels: { team: "web" } });
+const paused = await box.pause(); // Keeps memory, programs and files.
+const resumed = await paused.resume();
+const stopped = await resumed.stop(); // Keeps the files.
+const copy = await stopped.fork({ name: "web-copy" });
+await Promise.all([stopped.delete(), copy.delete()]);
 ```
 
-A finished stop or suspend has phase `closed`, outcome `suspended` and
-`status.persistence` set to `files` or `memory`. A stop that kept no files,
-or a suspend that kept no memory, fails its wait with `SandboxFailed`.
-Its `operationId` is the ticket and its `handle` the final snapshot. The
-SDK never retries with another kind of save. `start` and `resume` take an
-optional `size` and `seconds` and wait for `running`. `delete` waits for
-`closed` with outcome `destroyed`, and `destroy` does the same. Each takes
-`wait: false`, `timeoutMs`, `signal` and `requestId`. `connect` by ID or
-name can show a stopped or suspended sandbox with phase `suspended` and
-its `persistence`.
+`box.state` is `queued`, `starting`, `running`, `pausing`, `stopping`,
+`deleting`, `paused`, `stopped`, `deleted` or `failed`. When it is not what
+you asked for, `box.reason` has a `code` and a sentence. `box.status` is the
+whole answer of the API, including the price and the times. Storage is free.
 
-While the SDK waits, the server can hold a ticket read or delete for
-up to 20 seconds and reply as soon as the operation finishes. The SDK
-polls on older servers. Reconnecting and using `wait: false` still return
-immediately.
+A nested sandbox can only stop, because its memory cannot be saved.
 
-Cancel queued work with `await box.cancel()`. IDs, names, tickets and job
-IDs are 1 to 64 ASCII letters, digits, dashes or underscores. Any other
-value is refused before a request is sent.
+A sandbox runs until you stop or pause it. You can have it pause when nothing
+uses it, or set an end time. Both can change at any time:
 
-Check the current project and allowed actions with `await api.project()`. After a stop or pause, use `await box.snapshot("base")` to save the disk, including any credentials. If the save is local, Heaven uploads it first.
-
-Creating a snapshot requires `fork` permission. When `checkpoint` is `durable`, the save is in the archive and `await box.storage()` returns the storage record. Storage is free for paused sandboxes, stopped sandboxes and named snapshots. None of them expire. We’ll email you at least 30 days before introducing storage charges or retention limits.
-
-`storage.free_until` and `storage.expires_at` are both zero for a current save. Older receipts keep their original dates and show the settled charge in US microdollars in `storage.charged`.
-
-### Resume an interrupted wait
-
-When a status read fails after acceptance, `HeavenError.operationId` holds the
-lifecycle ticket or command job ID. Reconnect with `await (await api.ticket(ticket)).wait()`
-for a lifecycle change or `await (await box.result(job)).wait()` for a job.
-After reconnecting to a start ticket, check that `box.status.phase` is
-`running`. A cancelled start also ends the wait.
-
-If you lost the first response before getting a ticket or job ID, retry
-only with the original request ID and identical fields. A new ID can
-start new work.
-
-A timeout only stops the local wait. If creation times out before the
-cleanup block starts, reconnect by ticket. You can cancel queued work
-with `cancel` or delete the sandbox if it started. Once entered, the
-block deletes its sandbox on exit even if a command times out. To keep work across disconnects, create the sandbox outside that
-block and save its stable ID and ticket.
-
-List entries expose the RFC 3339 creation time in `box.createdAt`, or
-`undefined` when absent. The single-call file methods support up to 1 MiB. Read logs from
-the next byte offset while pending. Web previews are private by default.
-Only share an expiring link or make a preview public when intended.
-
-Use `box.transfer` for [resumable transfers](https://heaven.dev/docs/files#resumable) under `/work`.
-Keep the ticket returned by `start`. Send up to 512 KiB of bytes per chunk
-and verify the whole file with a SHA-256 digest at `commit`.
-
-### Limit outbound access
-
-Use `{ outbound: "off" }` at creation to disable outbound access.
-On enabled nodes, use `{ outbound: "domains:github.com,registry.npmjs.org" }`
-to limit HTTP and HTTPS to those hosts. This grants no integration access.
-The setting survives a restart or resume. See [outbound access](https://heaven.dev/docs/sandboxes#outbound).
-
-### Follow sandbox output
-
-Start a detached command with the logs permission, then read combined output as bytes. To reconnect, pass the byte count already received to `stream`.
-
-```typescript
-for await (const chunk of job.stream()) process.stdout.write(chunk);
+```ts
+await box.update({ idleTimeoutSeconds: 3600 }); // Pause it after an hour without use. 0 is never.
+await box.update({ stopAfterSeconds: 7200 }); // Stop it 2 hours after it started. 0 is never.
 ```
 
-Use `sandboxes.runBatch` to [run commands in temporary sandboxes](https://heaven.dev/docs/sdks#batch) with a concurrency limit and automatic cleanup.
+A paused sandbox can also start from its files alone. Its programs are lost:
+`await paused.start({ discardMemory: true })`.
 
-To [reuse installed dependencies](https://heaven.dev/docs/sdks#prepare), remove saved credentials, stop the sandbox and call `await box.snapshot("base")` on the stopped sandbox.
+## Go on after a restart
 
-To [pause after five quiet minutes](https://heaven.dev/docs/sandboxes#idle), pass `idleSeconds: 300, onIdle: "memory"` at creation. Use the files mode with nested VMs.
+Pass `wait: false` to get the sandbox or command as soon as Heaven has
+accepted it. Save its ID, and read it again later:
 
-Use `budgetMicros` at creation to [cap lifetime sandbox compute](https://heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+```ts
+const box = await api.create({ wait: false });
+const running = await (await api.getRun(box.run!)).wait();
 
-Pass `outbound: "integrations"` to [restrict a sandbox to the managed gateway](https://heaven.dev/docs/sandboxes#outbound). The sandbox still needs a separate grant for each service.
+const job = await running.exec("npm test", { wait: false });
+const result = await running.result(job.id);
+for await (const chunk of result.stream()) process.stdout.write(chunk.stdout);
+```
+
+After a lost connection `stream` goes on where it was. In another process, pass
+it the `next` of the last chunk you had.
+
+With `wait: false` it is up to you to delete the sandbox.
+
+Find sandboxes with `api.get("web")` or `api.list({ state: "running", labels: { team: "web" } })`.
+
+## Errors and retries
+
+When Heaven is busy or restarting, or when the connection is lost, the SDK
+sends the request again up to three times. It waits a little longer each
+time, and at least as long as Heaven asks for. Every change carries an
+idempotency key, so it is never done twice. Set `maxRetries` to change the
+number.
+
+A `HeavenError` has a `code` to branch on and a `message` to show.
+
+| Code | What it means |
+| --- | --- |
+| `insufficient_credit` | The workspace needs more credit. `missingMicros` says how much, in millionths of a US dollar. |
+| `permission_missing` | The key lacks `permission`. |
+| `wrong_state` | The sandbox is in `state`, which rules this out. |
+| `memory_saved` | The sandbox is paused with its programs. Resume it, or start it with `discardMemory`. |
+| `file_refused` | The file or folder could not be copied. The message says which and why. |
+| `no_answer` | No usable answer came back. A change may have been made. Send it again with the same `idempotencyKey` to find out. |
+| `sandbox_failed` | The sandbox ended in another state than you asked for. `handle` is the sandbox. |
+| `job_failed` | The command has no exit code, for example because the sandbox stopped. |
+| `cleanup_failed` | A new sandbox did not start and could not be deleted. Delete it yourself. |
+
+See [all codes](https://heaven.dev/docs/reference/retries). A wait that takes
+too long throws `SandboxTimeout`, and `await err.handle.wait()` goes on waiting.
+`err.handle.reason` says what a start waits for, such as `waiting_for_capacity`.
+
+## More
+
+- `box.readText`, `box.readFile` and `box.writeFile` carry up to 1 MiB, in any runtime.
+- `box.snapshot("base")` names the disk of a stopped or paused sandbox,
+  including any credentials on it. `api.create({ snapshot: "base" })` starts from it.
+- `api.runBatch(commands, { maxConcurrency: 4 })` runs
+  [each command in its own sandbox](https://heaven.dev/docs/sdks#batch).
+- `box.preview(3000)` gets a private web address for a port. `url` is for a
+  browser. A program calls `fetch(preview.origin, { headers: heaven.previewHeaders() })`,
+  where `heaven` is the client and its key has the `preview` permission.
+  A redirect to another site is not followed, so the key stays with Heaven. Its
+  address is in the header `Heaven-Location`.
+- `create`, `start`, `resume` and `fork` also take `stopAfterSeconds` and
+  [`idleTimeoutSeconds`](https://heaven.dev/docs/sandboxes#idle).
+- `outbound: "off"` or `outbound: "domains:github.com"` limits
+  [what the sandbox can reach](https://heaven.dev/docs/sandboxes#outbound).
+- `budgetMicros` caps [what one sandbox may cost](https://heaven.dev/docs/spending#sandbox-cap).
+
+## Upgrade from 0.11
+
+| 0.11 | 0.12 |
+| --- | --- |
+| `seconds` | `stopAfterSeconds` |
+| `idleSeconds`, `onIdle` | `idleTimeoutSeconds` |
+| `requestId`, `newRequestId()` | `idempotencyKey`, `newIdempotencyKey()` |
+| `connect(id)`, `ticket(ticket)` | `get(id)`, `getRun(run)` |
+| `suspend()`, `destroy()` | `pause()`, `delete()` |
+| `box.status.phase`, `outcome`, `persistence`, `pending` | `box.state` |
+| `box.ticket` | `box.run` |
+| `waitDurable()`, `checkpoint` | `box.status.protected` |
+| `job.job`, `job.text`, `job.output` | `job.id`, `job.stdout` and `job.stderr`, `job.stdoutRaw` and `job.stderrRaw` |
+| `job.pending` | `job.state === "running"` |
+| `logs(job, offset)`, `stream(offset)` | `logs(job, after)`, `stream(after)`, with the `next` of an earlier read |
+| `err.kind`, `retryAfter`, `operationId` | `err.code`, `retryAfterSeconds`, `run` or `job` |
+| `retries` | `maxRetries` |
+| `preview(port, { expiresIn })` | `preview(port, { expiresInSeconds })` |
+| `wallet().available` and other amounts | `wallet().available_micros` |
+| `quote()`, `extend()` | Removed. Storage is free and never expires. |
+
+Times are RFC 3339 text. `create` deletes a sandbox that does not start in
+time, and `exec` waits until the command ends.

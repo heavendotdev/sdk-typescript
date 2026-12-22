@@ -1,107 +1,93 @@
-// Heaven's refusals, as the /v1 API answers them (docs/API.md, "Answers";
-// docs/COMMANDS.md, "JSON contract and durable requests"), and the client's
-// own two for when no answer could be read.
-
 /**
- * Error categories for program decisions. Branch on these, never on the
- * message, whose wording can change.
+ * Why a request failed. Branch on it. Never on the message, whose wording
+ * can change. Heaven can add codes, so keep a default branch.
  *
- * `unknown` means the outcome is not established, never that it failed:
- * read the operation, or send the same change again with the same request
- * ID. `unavailable` means nothing changed and the same request can be sent
- * again later.
+ * Four codes come from the SDK itself. `no_answer` means that no usable
+ * answer arrived. `sandbox_failed` and `job_failed` mean that a wait ended
+ * without the result it was for. `cleanup_failed` means that a new sandbox
+ * did not start and could not be deleted.
  */
-export type ErrorKind =
-  | "invalid"
+export type ErrorCode =
+  | "invalid_request"
   | "unauthenticated"
-  | "denied"
-  | "not_found"
-  | "conflict"
-  | "over_capacity"
-  | "payment_required"
-  | "rate_limited"
-  | "busy"
-  | "unknown"
-  | "unauthorized"
-  | "forbidden"
   | "insufficient_credit"
-  | "method"
-  | "too_large"
-  | "snapshot_uploading"
+  | "spending_cap_reached"
+  | "budget_reached"
+  | "permission_missing"
+  | "forbidden"
+  | "not_found"
+  | "name_taken"
+  | "idempotency_key_reused"
+  | "wrong_state"
   | "sandbox_busy"
-  | "sandbox_not_running"
+  | "snapshot_uploading"
+  | "snapshot_unavailable"
+  | "size_unavailable"
+  | "cannot_be_placed"
+  | "domain_filter_unavailable"
+  | "memory_saved"
+  | "memory_unusable"
+  | "save_failed"
+  | "disk_lost"
+  | "changed"
+  | "sandbox_outdated"
   | "file_refused"
+  | "too_large"
+  | "too_many_requests"
+  | "too_many_starts"
+  | "too_many_sandboxes"
+  | "unavailable"
+  | "no_answer"
   | "sandbox_failed"
-  | "unavailable";
+  | "job_failed"
+  | "cleanup_failed"
+  | (string & {});
 
-/** A command the message tells the reader to run, such as `sandbox start web`. */
-export interface ErrorAction {
-  /** The command's catalog name, such as `sandbox start`. */
-  command: string;
-  /** The command as the message quotes it, such as `sandbox start web`. */
-  line: string;
+/** What a {@link HeavenError} knows besides its code and message. */
+export interface ErrorDetails {
+  /** The HTTP status, when an answer arrived. */
+  status?: number;
+  /** The option or field that is wrong. */
+  field?: string;
+  /** The permission that the key lacks. */
+  permission?: string;
+  /** The state that ruled the request out. */
+  state?: string;
+  /** The run to look at. */
+  run?: string;
+  /** The command to look at. */
+  job?: string;
+  /** The limit that was hit. */
+  limit?: number;
+  /** How much credit is missing, in millionths of a US dollar. */
+  missingMicros?: number;
+  /** Nothing is wrong with the request. The SDK sent it again after this wait, and it was still refused. */
+  retryAfterSeconds?: number;
+  /** The key that the change was sent with. Send the same change with it again and it is never done twice. */
+  idempotencyKey?: string;
+  cause?: unknown;
 }
 
-/** The `error` object of a refused /v1 request, as Heaven sends it. */
-export interface ServerError {
-  kind: ErrorKind;
-  message: string;
-  request_id?: string;
-  operation_id?: string;
-  url?: string;
-  action?: ErrorAction;
-  retry_after?: number;
-}
-
-/** A refusal from Heaven, or a request whose answer could not be read. */
+/** A request that Heaven refused, or one that got no usable answer. */
 export class HeavenError extends Error {
   override name = "HeavenError";
-  /** What went wrong; see {@link ErrorKind}. */
-  readonly kind: ErrorKind;
-  /** The HTTP status, when an answer arrived. */
-  readonly status: number | undefined;
-  /**
-   * The request's ID: the error's `request_id`, else the `Idempotency-Key`
-   * sent, else the `Heaven-Request-Id` header. Quote it to support. Send it
-   * again as `requestId` only for a command that takes one (docs/API.md,
-   * "Retries"); for those, a repeat answers the first request's answer and
-   * never does the change twice.
-   */
-  readonly requestId: string | undefined;
-  /** The operation a change with an unknown outcome may have started. */
-  readonly operationId: string | undefined;
-  /** The page that resolves it, such as Stripe's payment page for `payment_required`. */
-  readonly url: string | undefined;
-  /** The command the message suggests, for a program that offers its own control for it. */
-  readonly action: ErrorAction | undefined;
-  /** Seconds to wait before sending again, for `rate_limited`, `busy` and an `over_capacity` for a node with no room. */
-  readonly retryAfter: number | undefined;
-  /** The error object exactly as Heaven sent it, when it sent one. */
-  readonly error: ServerError | undefined;
+  readonly code: ErrorCode;
+  readonly status?: number;
+  readonly field?: string;
+  readonly permission?: string;
+  readonly state?: string;
+  readonly run?: string;
+  readonly job?: string;
+  readonly limit?: number;
+  readonly missingMicros?: number;
+  readonly retryAfterSeconds?: number;
+  readonly idempotencyKey?: string;
 
-  constructor(
-    kind: ErrorKind,
-    message: string,
-    details: {
-      status?: number;
-      requestId?: string;
-      operationId?: string;
-      url?: string;
-      action?: ErrorAction;
-      retryAfter?: number;
-      error?: ServerError;
-      cause?: unknown;
-    } = {},
-  ) {
-    super(message, details.cause === undefined ? undefined : { cause: details.cause });
-    this.kind = kind;
-    this.status = details.status;
-    this.requestId = details.requestId;
-    this.operationId = details.operationId;
-    this.url = details.url;
-    this.action = details.action;
-    this.retryAfter = details.retryAfter;
-    this.error = details.error;
+  constructor(code: ErrorCode, message: string, details: ErrorDetails = {}) {
+    const { cause, ...rest } = details;
+    super(message, cause === undefined ? undefined : { cause });
+    this.code = code;
+    Object.assign(this, rest);
   }
 }
 
