@@ -5,7 +5,8 @@
 // outside the folder that the caller named. A stream is read to its end and
 // checked before anything changes. Every parent in it is a folder of its own,
 // links are written last, and no link in the local folder is followed.
-import { type Heaven, RECONNECT_MS, fromBase64, newIdempotencyKey, toBase64 } from "./client.ts";
+import { type Heaven, RECONNECT_MS, fromBase64, newIdempotencyKey } from "./client.ts";
+import * as contract from "./contract.ts";
 import { HeavenError } from "./errors.ts";
 import type { SandboxCopy } from "./sandboxes.ts";
 
@@ -49,12 +50,27 @@ async function node(): Promise<Node> {
     ]);
     return { fs: fs.promises, constants: fs.constants, createReadStream: fs.createReadStream, path, stream, zlib, crypto, windows: path.sep === "\\" };
   } catch (cause) {
-    throw new HeavenError("invalid_request", "Copying needs a file system, as in Node.js, Deno or Bun. Use writeFile and readFile here.", { cause });
+    throw new HeavenError("invalid_request", "A copy, also of a file of more than 1 MiB, needs Node.js, Deno or Bun. Here, read and write files of up to 1 MiB.", { cause });
   }
 }
 
 function refuse(name: string, why: string): HeavenError {
   return new HeavenError("file_refused", `${name} ${why}.`);
+}
+
+/** A stream that cannot be unzipped, as an error of the SDK. Any other error stays as it is. */
+function damaged(err: unknown): unknown {
+  const { code } = (err ?? {}) as { code?: unknown };
+  return typeof code === "string" && code.startsWith("Z_") ? new HeavenError("file_refused", "The copy is damaged.", { cause: err }) : err;
+}
+
+/**
+ * The error of an upload whose files may be in place. The copy has no key,
+ * and by the next one another program can have changed them.
+ */
+function unconfirmed(err: HeavenError): HeavenError {
+  const why = err.code === "no_answer" ? "The sandbox did not confirm the copy." : err.message;
+  return new HeavenError(err.code, `${why} All or part of the copy may be in place, so look at the path before you copy it again.`, { ...err, outcomeUnknown: true, idempotencyKey: undefined, cause: err });
 }
 
 const BAD_NAME = "has a name that this copy cannot carry";
@@ -84,6 +100,7 @@ interface Entry {
 }
 
 const TYPES: Record<string, Kind> = { "0": "file", "\0": "file", "5": "folder", "2": "link" };
+const USTAR = "ustar\u000000";
 
 /** The header of one entry. Its exact name, time and size go into a PAX record before it. */
 export function header(entry: Entry): Uint8Array {
@@ -115,7 +132,7 @@ export function header(entry: Entry): Uint8Array {
     put(148, "        ");
     put(156, type);
     if (plain(target)) put(157, target);
-    put(257, "ustar\u000000");
+    put(257, USTAR);
     octal(148, 7, b.reduce((sum, byte) => sum + byte, 0));
     b[154] = 0;
     return b;
@@ -196,7 +213,11 @@ async function* entries(source: AsyncIterable<Uint8Array>): AsyncGenerator<Entry
       continue;
     }
     if (pax.size !== undefined) size = Number(pax.size);
-    const name = text("path", field(0, 100)).replace(/(?<=.)\/$/, "");
+    // A USTAR name too long for its field begins in the prefix field, as Go
+    // writes one without PAX records. A GNU header keeps times there.
+    const prefix = new TextDecoder().decode(block.subarray(257, 265)) === USTAR ? field(345, 155) : block.subarray(0, 0);
+    const full = prefix.length ? new Uint8Array([...prefix, 0x2f, ...field(0, 100)]) : field(0, 100);
+    const name = text("path", full).replace(/(?<=.)\/$/, "");
     const kind = TYPES[type];
     if (!kind || !Number.isSafeInteger(size) || size < 0 || (kind !== "file" && size !== 0)) throw refuse(name, "is not valid in a folder copy");
     let left = size;
@@ -504,39 +525,30 @@ async function unpack({ fs, path, crypto, windows }: Node, source: AsyncIterable
 
 // ---- The copy
 
-interface Step {
-  run: string;
-  /** Where the answer's data ends. */
-  offset: number;
-  /** Base64. */
-  data?: string;
-  /** More of the stream follows, or the commit has not finished: ask again. */
-  growing?: boolean;
-  committed?: boolean;
-  files?: number;
-  skipped?: string[];
-  changed?: string[];
-}
-
 /** One copy, which the sandbox knows by its ID. It knows a repeated step by its offset, so a lost answer does no harm. */
 class Copy {
   readonly #client: Heaven;
-  readonly #path: string;
+  readonly #sandbox: string;
   readonly #transfer: { id: string; direction: "pack" | "unpack"; path: string };
   readonly #stop = new AbortController();
   readonly #signal: AbortSignal;
   #run?: string;
+  /** The sandbox has ended the copy, so there is nothing to drop. */
+  #ended = false;
 
-  constructor(client: Heaven, path: string, direction: "pack" | "unpack", remote: string, caller: AbortSignal | undefined) {
+  constructor(client: Heaven, sandbox: string, direction: "pack" | "unpack", remote: string, caller: AbortSignal | undefined) {
     this.#client = client;
-    this.#path = path;
+    this.#sandbox = sandbox;
     this.#transfer = { id: newIdempotencyKey(), direction, path: remote };
     this.#signal = caller ? AbortSignal.any([caller, this.#stop.signal]) : this.#stop.signal;
   }
 
-  async #step(step: string, fields: object = {}, data?: Uint8Array, signal = this.#signal): Promise<Step> {
-    const reply = await this.#client.request<Step>({
-      method: "POST", path: this.#path, body: { transfer: { ...this.#transfer, step, ...fields }, run: this.#run, data: data && toBase64(data) },
+  /** An answer that is still `growing` has more to come, or its commit has not finished: ask again. */
+  async #step(step: string, fields: Partial<contract.TransferStep> = {}, data?: Uint8Array, signal = this.#signal): Promise<contract.TransferResult> {
+    const reply = await this.#client.request<contract.TransferResult>({
+      ...contract.transferRequest(this.#sandbox, { transfer: { ...this.#transfer, step, ...fields }, run: this.#run, data }),
+      // Only the commit of an upload changes what is at the path.
+      idempotency: this.#transfer.direction === "unpack" && step === "commit" ? "fields" : "read",
       signal, reconnectMs: this.#run ? RECONNECT_MS : 0,
     });
     this.#run = reply.run;
@@ -560,30 +572,57 @@ class Copy {
   }
 
   /** Have the sandbox check the stream and, for an upload, put it in place. */
-  async commit(digest: string): Promise<Step> {
-    for (;;) {
-      const reply = await this.#step("commit", { digest });
-      if (!reply.growing) return reply;
+  async commit(digest: string): Promise<contract.TransferResult> {
+    // Once an answer says that it is at work, no later refusal means that nothing was changed.
+    let placing = false;
+    try {
+      for (;;) {
+        const reply = await this.#step("commit", { digest });
+        if (!reply.growing) {
+          this.#ended = true;
+          return reply;
+        }
+        placing = this.#transfer.direction === "unpack";
+      }
+    } catch (err) {
+      throw err instanceof HeavenError && (placing || err.outcomeUnknown) ? unconfirmed(err) : err;
     }
   }
 
   /** End what is under way, and let the sandbox forget the copy. */
   async abort(): Promise<void> {
     this.#stop.abort();
-    if (this.#run) await this.#step("abort", {}, undefined, AbortSignal.timeout(5000)).catch(() => {});
+    if (this.#run && !this.#ended) await this.#step("abort", {}, undefined, AbortSignal.timeout(5000)).catch(() => {});
   }
 }
 
-export async function upload(client: Heaven, path: string, local: string, remote: string, signal?: AbortSignal): Promise<SandboxCopy> {
+export async function upload(client: Heaven, sandbox: string, local: string, remote: string, signal?: AbortSignal): Promise<SandboxCopy> {
   const system = await node();
   await system.fs.stat(local);
   const report: SandboxCopy = { files: 0, skipped: [], changed: [] };
-  const copy = new Copy(client, path, "unpack", remote, signal);
+  return send(system, new Copy(client, sandbox, "unpack", remote, signal), pack(system, local, report), report);
+}
+
+/** Write one file from memory. Nothing of it is written on this computer. */
+export async function write(client: Heaven, sandbox: string, remote: string, data: Uint8Array, signal?: AbortSignal): Promise<void> {
+  const system = await node();
+  await send(system, new Copy(client, sandbox, "unpack", remote, signal), single(data), { files: 1, skipped: [], changed: [] });
+}
+
+/** The tar stream of one file, which gets the permissions that a direct write gives it. */
+async function* single(data: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield header({ name: ".", kind: "file", mode: 0o600, mtime: Date.now() / 1000, size: data.length, target: "" });
+  for (let at = 0; at < data.length; at += CHUNK) yield data.subarray(at, at + CHUNK);
+  yield new Uint8Array(padded(data.length) - data.length + 2 * BLOCK);
+}
+
+/** Send a tar stream and put it in place. `report` has the number of its files once it has ended. */
+async function send(system: Node, copy: Copy, tar: AsyncIterable<Uint8Array>, report: SandboxCopy): Promise<SandboxCopy> {
   try {
     await copy.start();
     const hash = system.crypto.createHash("sha256");
     const gzip = system.zlib.createGzip({ level: 1 });
-    system.stream.pipeline(system.stream.Readable.from(pack(system, local, report)), gzip, () => {});
+    system.stream.pipeline(system.stream.Readable.from(tar), gzip, () => {});
     const sending = new Set<Promise<void>>();
     let failed: { err: unknown } | undefined;
     let offset = 0;
@@ -624,12 +663,75 @@ async function* chunks(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8A
   if (size) yield chunk.subarray(0, size);
 }
 
-export async function download(client: Heaven, path: string, remote: string, local: string, signal?: AbortSignal): Promise<SandboxCopy> {
+/** The stream of a copy out of the sandbox, in order, and into the hash. */
+async function* received(copy: Copy, hash: Crypto.Hash): AsyncGenerator<Uint8Array> {
+  const asked: Promise<{ data: Uint8Array; more: boolean }>[] = [];
+  for (let next = 0, more = true; more;) {
+    for (; asked.length < AT_ONCE; next += CHUNK) {
+      const answer = copy.receive(next);
+      answer.catch(() => {});
+      asked.push(answer);
+    }
+    const answer = await asked.shift()!;
+    more = answer.more;
+    hash.update(answer.data);
+    if (answer.data.length) yield answer.data;
+  }
+  await Promise.allSettled(asked); // past the end
+}
+
+/**
+ * Read one file into memory. Nothing of it is written on this computer, and it
+ * is only returned once its digest was checked. When it `changed` meanwhile,
+ * the end can be missing.
+ */
+export async function read(client: Heaven, sandbox: string, remote: string, signal?: AbortSignal): Promise<{ data: Uint8Array; changed: boolean }> {
+  const system = await node();
+  const copy = new Copy(client, sandbox, "pack", remote, signal);
+  const hash = system.crypto.createHash("sha256");
+  const unzip = system.zlib.createGunzip();
+  try {
+    await copy.start();
+    system.stream.pipeline(system.stream.Readable.from(received(copy, hash)), unzip, () => {});
+    const plain: AsyncIterator<Uint8Array> = unzip[Symbol.asyncIterator]();
+    let data: Uint8Array | undefined;
+    for await (const { kind, size, content } of entries({ [Symbol.asyncIterator]: () => plain })) {
+      // Only here does a link show that it leads to a folder.
+      if (data || kind !== "file") throw refuse(remote, "is not a file. Copy a folder with copyToLocal");
+      data = room(remote, size);
+      let at = 0;
+      for await (const part of content) {
+        data.set(part, at);
+        at += part.length;
+      }
+    }
+    while (!(await plain.next()).done); // The digest is of the whole stream.
+    const { files, changed = [] } = await copy.commit(hash.digest("hex"));
+    if (!data || files !== 1) throw refuse("The copy", "is not complete");
+    return { data, changed: changed.length > 0 };
+  } catch (err) {
+    await copy.abort();
+    throw damaged(err);
+  } finally {
+    unzip.destroy();
+  }
+}
+
+/** The size is what the sandbox says. Memory that nothing is written to costs nothing, so a wrong one does no harm. */
+function room(name: string, size: number): Uint8Array {
+  try {
+    return new Uint8Array(size);
+  } catch (cause) {
+    throw new HeavenError("too_large", `${name} is too large to read into memory. Copy it with copyToLocal.`, { cause });
+  }
+}
+
+export async function download(client: Heaven, sandbox: string, remote: string, local: string, signal?: AbortSignal): Promise<SandboxCopy> {
   const system = await node();
   const { fs, path: names } = system;
   const target = names.resolve(local);
   const report: SandboxCopy = { files: 0, skipped: [], changed: [] };
-  const copy = new Copy(client, path, "pack", remote, signal);
+  const copy = new Copy(client, sandbox, "pack", remote, signal);
   // The whole stream waits beside the target, so a copy that fails changes nothing.
   const staged = names.join(names.dirname(target), `.heaven-${newIdempotencyKey()}.part`);
   try {
@@ -638,19 +740,7 @@ export async function download(client: Heaven, path: string, remote: string, loc
     const hash = system.crypto.createHash("sha256");
     const part = await fs.open(staged, "wx", 0o600);
     try {
-      const asked: Promise<{ data: Uint8Array; more: boolean }>[] = [];
-      for (let next = 0, more = true; more;) {
-        for (; asked.length < AT_ONCE; next += CHUNK) {
-          const answer = copy.receive(next);
-          answer.catch(() => {});
-          asked.push(answer);
-        }
-        const answer = await asked.shift()!;
-        hash.update(answer.data);
-        await part.writeFile(answer.data);
-        more = answer.more;
-      }
-      await Promise.allSettled(asked); // past the end
+      for await (const data of received(copy, hash)) await part.writeFile(data);
     } finally {
       await part.close();
     }
@@ -668,7 +758,7 @@ export async function download(client: Heaven, path: string, remote: string, loc
     return report;
   } catch (err) {
     await copy.abort();
-    throw err;
+    throw damaged(err);
   } finally {
     await fs.rm(staged, { force: true });
   }

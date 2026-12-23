@@ -11,13 +11,13 @@ const api = new Heaven({ baseUrl }).sandboxes;
 const project = await api.project();
 assert.equal(project.selected, project.project.id);
 const memory = process.env.HEAVEN_TEST_MEMORY_SIZE;
-const options = { size: memory, idempotencyKey: "smoke-" + crypto.randomUUID(), stopAfterSeconds: 60, labels: { test: "smoke" }, wait: false };
+const options = { size: memory, idempotencyKey: "smoke-" + crypto.randomUUID(), stopAfterSeconds: 60, labels: { test: "smoke" } };
 const accepted = await api.create(options);
 try {
-  const retry = await api.create(options);
+  const retry = await api.create({ ...options, wait: false });
   assert.equal(retry.id, accepted.id);
   assert.equal(retry.run, accepted.run);
-  await accepted.wait();
+  await retry.wait();
   const box = await api.getRun(accepted.run!);
   assert.equal(box.state, "running");
   assert.equal((await api.get(box.name)).id, accepted.id);

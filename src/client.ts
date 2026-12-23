@@ -1,8 +1,9 @@
+import { problem } from "./contract.ts";
 import { HeavenError, type ErrorDetails } from "./errors.ts";
 import { projectLogin } from "./login.ts";
 import { Sandboxes } from "./sandboxes.ts";
 
-export const VERSION = "0.12.0";
+export const VERSION = "0.13.0";
 
 export type Fields = Record<string, unknown>;
 
@@ -41,6 +42,11 @@ export interface ChangeOptions extends CallOptions {
    * 1 to 64 letters, digits, dashes or underscores. Sending the same change
    * with it again answers the first one and never does it twice. Save your
    * own to repeat a change after your program restarts.
+   *
+   * A key belongs to one operation. Do not share it between programs or calls
+   * that run at the same time: a `create` or `fork` that gives up deletes a
+   * sandbox that is still in the queue, also one that another call with this
+   * key waits for.
    */
   idempotencyKey?: string;
 }
@@ -56,6 +62,13 @@ export interface RequestSpec extends ChangeOptions {
   body?: Fields | Uint8Array;
   /** How long Heaven may hold the answer because the request asks it to, in milliseconds. */
   waitMs?: number;
+  /**
+   * What happens if a request that is not a GET arrives twice. A `read`
+   * changes nothing, so its errors never have `outcomeUnknown`. A `key`, the
+   * default, is a change that is made once for each idempotency key. `fields`
+   * is a change that can be repeated as it is.
+   */
+  idempotency?: "read" | "key" | "fields";
   /** Go on after `maxRetries` for this long, in milliseconds. For work that must outlast a lost connection. */
   reconnectMs?: number;
 }
@@ -144,27 +157,34 @@ export class Heaven {
       body = JSON.stringify(spec.body);
       headers["Content-Type"] = "application/json";
     }
+    const read = key === undefined || spec.idempotency === "read";
+    const change = read ? undefined : { key, asIs: spec.idempotency === "fields" };
     const file = SANDBOX_FILES.test(spec.path);
     const timeoutMs = (file ? this.#fileTimeoutMs : this.#timeoutMs) + (spec.waitMs ?? 0);
     let lost: number | undefined;
+    // One answer that leaves it open whether the change was made is enough. What Heaven says of a later try does not settle it.
+    let unknown = false;
     for (let attempt = 0; ; attempt++) {
       const timeout = AbortSignal.timeout(timeoutMs);
       const signal = spec.signal ? AbortSignal.any([spec.signal, timeout]) : timeout;
       let refused: Refusal;
       try {
         const response = await this.#fetch(url, { method: spec.method, headers, body: body as BodyInit | undefined, signal, redirect: "error" });
-        const result = await answer<T>(response, key, file && spec.method === "GET");
+        const result = await answer<T>(response, change, file && spec.method === "GET");
         if ("data" in result) return result.data;
         refused = result;
       } catch (cause) {
         if (spec.signal?.aborted) throw spec.signal.reason;
         const why = timeout.aborted ? "Heaven did not answer in time." : "The connection to Heaven failed.";
-        refused = { again: true, error: noAnswer(why, key, { cause }) };
+        refused = { again: true, error: noAnswer(why, change, { cause }) };
       }
       const { again, error } = refused;
+      unknown ||= error.outcomeUnknown === true;
       lost ??= performance.now();
       const more = attempt < this.#maxRetries || performance.now() - lost < (spec.reconnectMs ?? 0);
-      if (!again || !more || (error.retryAfterSeconds ?? 0) > MAX_RETRY_SECONDS) throw error;
+      if (!again || !more || (error.retryAfterSeconds ?? 0) > MAX_RETRY_SECONDS) {
+        throw Object.assign(error, { attempts: attempt + 1, outcomeUnknown: unknown || undefined });
+      }
       await sleep(retryDelay(attempt, error.retryAfterSeconds), spec.signal);
     }
   }
@@ -208,52 +228,78 @@ interface Refusal {
   error: HeavenError;
 }
 
-/** The `error` object as Heaven sends it. */
-interface Problem {
-  code: string;
-  message: string;
-  field?: string;
-  permission?: string;
-  state?: string;
-  run?: string;
-  limit?: number;
-  missing_micros?: number;
-  retry_after_seconds?: number;
+/** What an error has to say about a change. A read has nothing of it. */
+export interface Change {
+  key: string;
+  /** It can be repeated as it is, whatever its key. */
+  asIs?: boolean;
 }
 
-async function answer<T>(response: Response, key: string | undefined, raw: boolean): Promise<{ data: T } | Refusal> {
+async function answer<T>(response: Response, change: Change | undefined, raw: boolean): Promise<{ data: T } | Refusal> {
   if (raw && response.status === 200) return { data: new Uint8Array(await response.arrayBuffer()) as T };
   const text = await response.text();
-  let body: { error?: Problem } | undefined;
+  let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {}
   const { status } = response;
   if (response.ok && body && typeof body === "object") return { data: body as T };
-  const e = body?.error;
-  if (e && typeof e.code === "string" && typeof e.message === "string") {
-    // This field alone says that the same request can be sent again.
-    const retryAfterSeconds = e.retry_after_seconds;
+  const refused = problem(body);
+  if (refused) {
+    const { code, message, field, permission, state, run, limit, missing_micros: missingMicros, retry_after_seconds: retryAfterSeconds, idempotency_key: _, outcome_unknown: sent, ...more } = refused as typeof refused & { outcome_unknown?: unknown };
     return {
+      // This field alone says that the same request can be sent again.
       again: retryAfterSeconds !== undefined,
-      error: new HeavenError(e.code, e.message, {
-        status, retryAfterSeconds, field: e.field, permission: e.permission, state: e.state, run: e.run, limit: e.limit,
-        missingMicros: e.missing_micros, idempotencyKey: key,
+      error: new HeavenError(code, message, {
+        status, retryAfterSeconds, field, permission, state, run, limit, missingMicros, idempotencyKey: change?.key,
+        // Heaven can answer 503 after it accepted a change. Or it says of an earlier request with this key that it was sent on.
+        outcomeUnknown: (change !== undefined && (status >= 500 || code === "outcome_unknown" || sent === true)) || undefined,
+        details: Object.keys(more).length ? more : undefined,
       }),
     };
   }
-  // A proxy's page, or an answer that was cut short.
-  const again = response.ok || status === 502 || status === 503 || status === 504;
-  return { again, error: noAnswer(`HTTP ${status} came back without an answer from Heaven.`, key, { status }) };
+  // A proxy's page, or an answer that was cut short. Cloudflare answers 520
+  // to 530 of its own while it cannot reach Heaven.
+  const again = response.ok || status >= 500;
+  return { again, error: noAnswer(`HTTP ${status} came back without an answer from Heaven.`, change, { status }) };
 }
 
 // A read changed nothing. A change may have been made before its answer
 // was lost.
-function noAnswer(why: string, key: string | undefined, details: ErrorDetails): HeavenError {
-  const next = key === undefined
+export function noAnswer(why: string, change: Change | undefined, details: ErrorDetails = {}): HeavenError {
+  const next = change === undefined
     ? "Try again in a moment."
-    : `The change may or may not have been made. Send it again with idempotency key ${key} to find out. It is never made twice.`;
-  return new HeavenError("no_answer", `${why} ${next}`, { ...details, idempotencyKey: key });
+    : `The change may or may not have been made. ${change.asIs ? "It is safe to do the same again." : `Send it again with idempotency key ${change.key} to find out. It is never made twice.`}`;
+  return new HeavenError("no_answer", `${why} ${next}`, { ...details, idempotencyKey: change?.key, outcomeUnknown: change && true });
+}
+
+/** What an answer must say. Without this, `undefined` could pass for "no", and that or `""` for the digest that guards the next edit. `change` is for the answer to one. */
+export function said<T>(value: T | null | undefined, what: string, change?: Change): T {
+  if (value === null || value === undefined || value === "") throw noAnswer(`Heaven's answer does not say ${what}.`, change);
+  return value;
+}
+
+/** Where the next page is. An older Heaven has only `next` for files. */
+interface Page {
+  next_cursor?: string | null;
+  next?: string;
+}
+
+/**
+ * Every page of a list, each only when it is asked for. A short or empty page
+ * is not the end: only a missing cursor is. One that was followed before
+ * would go round for ever, so it is an error.
+ */
+export async function* pages<T extends Page>(read: (cursor: string | undefined) => Promise<T>): AsyncGenerator<T, void, undefined> {
+  const followed = new Set<string>();
+  for (let cursor: string | undefined; ;) {
+    const page = await read(cursor);
+    yield page;
+    const next = page.next_cursor || page.next;
+    if (!next) return;
+    if (followed.has(next)) throw noAnswer("Heaven's answer leads back to a page that was already read, so the list is not complete.", undefined);
+    followed.add(cursor = next);
+  }
 }
 
 /**
@@ -278,12 +324,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
-}
-
+/** The contract's `decoded` gives the same bytes. This takes a millisecond for a chunk of a copy, where that takes 28. */
 export function fromBase64(text: string): Uint8Array {
   const binary = atob(text);
   const bytes = new Uint8Array(binary.length);

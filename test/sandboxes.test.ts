@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Sandbox, SandboxFailed, type SandboxJob, SandboxTimeout } from "../src/index.ts";
+import { type Sandbox, type Sandboxes, SandboxFailed, type SandboxJob, SandboxTimeout } from "../src/index.ts";
 import { clock, job, refusal, sandbox, serve, type Reply } from "./server.ts";
 
 /** Answers in order. */
@@ -110,6 +110,63 @@ test("a wait that timed out goes on from its handle", async (t) => {
   assert(err instanceof SandboxTimeout);
   assert.equal((await err.handle.wait()).state, "stopped");
   assert.deepEqual(paths().slice(1), ["POST /v2/sandboxes/s/stop", "GET /v2/runs/r?wait_seconds=20"]);
+});
+
+test("a wait for a sandbox without a run reads it by its ID, and once it has a run only that", async (t) => {
+  clock(t);
+  const lookups: Record<string, (api: Sandboxes) => Promise<Sandbox>> = {
+    list: async api => (await api.list({ state: "queued" }))[0]!,
+    get: api => api.get("web"),
+    getOrCreate: async api => (await api.getOrCreate("web")).sandbox,
+  };
+  const queued = sandbox("queued", { run: null });
+  for (const [name, look] of Object.entries(lookups)) {
+    const found: Reply = name === "list" ? { json: { sandboxes: [queued.json], next_cursor: null } } : queued;
+    // The name can be another sandbox's by now, and the sandbox can get another run. Neither is what was waited for.
+    const byId: Reply[] = [queued, queued, sandbox("starting", { run: "r1" }), sandbox("running", { run: "r2" })];
+    const byRun: Reply[] = [sandbox("starting", { run: "r1" }), sandbox("running", { run: "r1" })];
+    const { heaven, seen, paths } = serve((r, n) => n === 1 ? found :
+      (r.url.pathname === "/v2/sandboxes/s" ? byId.shift() : r.url.pathname === "/v2/runs/r1" ? byRun.shift() : undefined) ?? refusal(404, "not_found"));
+    const box = await look(heaven.sandboxes);
+    assert.deepEqual([box.state, box.run], ["queued", undefined], name);
+    const running = await box.wait();
+    assert.deepEqual([running.id, running.state, running.run], ["s", "running", "r1"], name);
+    const id = "GET /v2/sandboxes/s?wait_seconds=20", run = "GET /v2/runs/r1?wait_seconds=20";
+    assert.deepEqual(paths().slice(1), [id, id, id, run, run], name);
+    // Heaven answered at once here, and is still not asked more than every 250 milliseconds.
+    for (let i = 2; i < seen.length; i++) assert(seen[i]!.at - seen[i - 1]!.at >= 250, `${name}, ${i}`);
+  }
+});
+
+test("a wait for a sandbox without a run ends in time, on an abort and on a refusal, and changes nothing", async (t) => {
+  clock(t);
+  const queued = sandbox("queued", { run: null });
+  const waiting = async (answer: (n: number) => Reply) => {
+    const server = serve((_, n) => n === 1 ? queued : answer(n - 1));
+    return { ...server, box: await server.heaven.sandboxes.get("web") };
+  };
+  const slow = await waiting(() => queued);
+  const err = await slow.box.wait({ timeoutMs: 3000 }).catch((e: unknown) => e);
+  assert(err instanceof SandboxTimeout);
+  assert.deepEqual([(err.handle as Sandbox).id, err.handle.state, (err.handle as Sandbox).run], ["s", "queued", undefined]);
+  assert(slow.seen.at(-1)!.at - slow.seen[0]!.at <= 3000);
+  assert.deepEqual(new Set(slow.paths().slice(1)), new Set(["GET /v2/sandboxes/s?wait_seconds=2", "GET /v2/sandboxes/s?wait_seconds=1", "GET /v2/sandboxes/s"]));
+
+  // It outlasts a lost connection for longer than a single request would.
+  const lost = await waiting(n => n < 8 ? "drop" : sandbox("running"));
+  assert.equal((await lost.box.wait()).run, "r");
+
+  const abort = new AbortController(), reason = new Error("enough");
+  const held = await waiting(() => (setImmediate(() => abort.abort(reason)), "hang"));
+  await assert.rejects(held.box.wait({ signal: abort.signal }), (e: unknown) => e === reason);
+  assert.equal(held.seen.length, 2);
+
+  for (const [status, code] of [[404, "not_found"], [403, "permission_missing"]] as const) {
+    const refused = await waiting(n => n === 1 ? queued : refusal(status, code));
+    await assert.rejects(refused.box.wait(), { name: "HeavenError", code, status, sandbox: "s" });
+    assert.equal(refused.seen.length, 3);
+    assert(refused.seen.every(r => r.method === "GET"));
+  }
 });
 
 test("exec waits for as long as the command runs, without running it twice", async (t) => {
@@ -284,6 +341,20 @@ test("runBatch bounds live sandboxes, keeps the order and deletes each one", asy
   const failing = script(sandbox("running"), refusal(403, "permission_missing"), sandbox("deleted"));
   await assert.rejects(failing.heaven.sandboxes.runBatch(["first", "skip"], { maxConcurrency: 1 }), { code: "permission_missing" });
   assert.deepEqual(failing.paths().map(p => p.split("?")[0]), ["POST /v2/sandboxes", "POST /v2/sandboxes/s/exec", "DELETE /v2/sandboxes/s"]);
+});
+
+test("runBatch refuses a key, which would give every command the same sandbox", async () => {
+  const { heaven, seen, paths } = serve(r => r.method === "DELETE" ? sandbox("deleted") : r.url.pathname.endsWith("/exec") ? job("finished") : sandbox("running"));
+  // The types leave it out, but take a variable that has it. JavaScript takes anything.
+  const keyed = { maxConcurrency: 2, idempotencyKey: "mine" };
+  await assert.rejects(heaven.sandboxes.runBatch(["one", "two"], keyed), { name: "TypeError", message: /idempotencyKey/ });
+  assert.deepEqual(paths(), []);
+  // Without one, each command still gets its own, and a create takes the caller's.
+  await heaven.sandboxes.runBatch(["one", "two"], { ...keyed, idempotencyKey: undefined } as { maxConcurrency: number });
+  const creates = seen.filter(r => r.url.pathname === "/v2/sandboxes");
+  assert.equal(new Set(creates.map(r => r.headers.get("idempotency-key"))).size, 2);
+  await heaven.sandboxes.create({ idempotencyKey: "mine" });
+  assert.equal(seen.at(-1)!.headers.get("idempotency-key"), "mine");
 });
 
 test("files, transfers and previews keep their bytes and fields", async () => {

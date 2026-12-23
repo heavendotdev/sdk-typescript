@@ -15,6 +15,7 @@ export interface Seen {
 export type Reply =
   | { status?: number; json: unknown }
   | { status?: number; text: string }
+  | { status?: number; bytes: Uint8Array }
   /** The connection fails. */
   | "drop"
   /** Never answer. */
@@ -39,7 +40,8 @@ export function serve(answer: (req: Seen, n: number) => Reply | Promise<Reply>, 
         signal.throwIfAborted();
         return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
       }
-      return "json" in reply ? Response.json(reply.json, { status: reply.status }) : new Response(reply.text, { status: reply.status });
+      if ("json" in reply) return Response.json(reply.json, { status: reply.status });
+      return new Response("text" in reply ? reply.text : reply.bytes as BodyInit, { status: reply.status });
     },
   });
   return { heaven, seen, paths: () => seen.map(r => `${r.method} ${r.url.pathname}${r.url.search}`) };
@@ -73,7 +75,7 @@ export function refusal(status: number, code: string, more: Record<string, unkno
 
 const status = {
   sandbox: "s", name: "web", state: "running", reason: null, run: "r", size: "medium", nested: false, template: null, template_digest: null,
-  labels: {}, protected: false, created_at: "2026-12-21T17:20:04Z", queued_at: null, queue_expires_at: null, started_at: null,
+  labels: {}, created_at: "2026-12-21T17:20:04Z", queued_at: null, queue_expires_at: null, started_at: null,
   stopped_at: null, stop_at: null, idle_timeout_seconds: 3600, idle_pause_at: null, cost: null,
 };
 
