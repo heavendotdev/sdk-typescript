@@ -430,6 +430,30 @@ async function unpack({ fs, path, crypto, windows }: Node, source: AsyncIterable
   };
   const temporary = (name: string) => path.join(at(parent(name)), ".heaven-" + crypto.randomUUID());
 
+  // The names that were written, by what they have in common, and the names that were left out.
+  const written = new Map<string, string[]>(), left = new Set<string>();
+  /**
+   * Whether an earlier name of the stream has the place of this one. macOS and
+   * Windows give README and readme one place, and macOS both ways to write an
+   * accent. The disk decides about names that are alike.
+   */
+  const taken = async (name: string) => {
+    const alike = name.normalize("NFD").toLowerCase().toUpperCase().normalize("NFD");
+    const earlier = written.get(alike) ?? [];
+    const found = earlier.length ? await fs.lstat(at(name), { bigint: true }).catch(missing) : undefined;
+    for (const other of found ? earlier : []) {
+      const there = await fs.lstat(at(other), { bigint: true }).catch(missing);
+      if (there && there.dev === found!.dev && there.ino === found!.ino) return true;
+    }
+    written.set(alike, [...earlier, name]);
+    return false;
+  };
+  /** Write nothing under this name. What is below a folder that is left goes with it and is not named. */
+  const leave = (name: string) => {
+    if (!left.has(parent(name))) report.skipped.push(name);
+    left.add(name);
+  };
+
   /** Give a file or folder its mode and time. */
   const dress = async (made: string, { mode, mtime }: Entry) => {
     await fs.chmod(made, mode);
@@ -481,6 +505,8 @@ async function unpack({ fs, path, crypto, windows }: Node, source: AsyncIterable
       root = await fs.realpath(target);
       known.set(".", await identity(root));
       if (made) folders.push(entry);
+    } else if (left.has(parent(name)) || (kind !== "link" && await taken(name) && !(kind === "folder" && await identity(at(name))))) {
+      leave(name); // but two folders become one
     } else if (kind === "folder") {
       await still(parent(name));
       let stats = await fs.lstat(at(name)).catch(missing);
@@ -500,6 +526,10 @@ async function unpack({ fs, path, crypto, windows }: Node, source: AsyncIterable
   }
   // Links come last, so nothing in the stream is ever written through one.
   for (const { name, target: link } of links) {
+    if (await taken(name)) {
+      leave(name);
+      continue;
+    }
     const made = temporary(name);
     await still(parent(name));
     try {

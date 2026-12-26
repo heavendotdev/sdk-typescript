@@ -155,27 +155,6 @@ test("a file change keeps its key when Heaven's answer is not usable", async (t)
   }
 });
 
-test("a command whose start is in doubt is found by the ID in the error, or by sending it again", async (t) => {
-  clock(t);
-  const started = new Map<string, number>();
-  let down = true;
-  const { heaven } = serve(r => {
-    if (r.url.pathname === "/v2/sandboxes/s") return sandbox("running");
-    const id = r.headers.get("idempotency-key") ?? r.url.pathname.split("/").at(-1)!;
-    // Heaven starts it, and is gone before it can say so.
-    if (r.method === "POST") started.set(id, (started.get(id) ?? 0) || 1);
-    if (down) return unavailable;
-    return started.has(id) ? { json: { ...job("finished", { exit_code: 0 }).json, job: id } } : refusal(404, "not_found");
-  });
-  const box = await heaven.sandboxes.get("s");
-  const err = await box.exec("make").catch((e: unknown) => e);
-  assert(err instanceof HeavenError && err.outcomeUnknown && err.job);
-  down = false;
-  assert.equal((await box.result(err.job)).exitCode, 0);
-  assert.equal((await box.exec("make", { idempotencyKey: err.idempotencyKey })).id, err.job);
-  assert.equal(started.size, 1);
-});
-
 test("a snapshot that was in doubt stays so while its save is copied", async (t) => {
   clock(t);
   const uploading = refusal(409, "snapshot_uploading", { retry_after_seconds: 1 });

@@ -51,11 +51,13 @@ function scratch(t: TestContext): string {
 }
 
 /** Everything below a folder: links by where they lead, files by mode and content. */
-function tree(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const name of (fs.readdirSync(dir, { recursive: true }) as string[]).sort()) {
+function tree(dir: string, below = "", out: Record<string, string> = {}): Record<string, string> {
+  // Recursive readdir follows directory links and counts their contents twice.
+  for (const child of fs.readdirSync(path.join(dir, below)).sort()) {
+    const name = path.join(below, child);
     const at = path.join(dir, name), stats = fs.lstatSync(at);
     out[name] = stats.isSymbolicLink() ? "-> " + fs.readlinkSync(at) : (stats.mode & 0o777).toString(8) + (stats.isFile() ? " " + fs.readFileSync(at, "latin1") : "/");
+    if (stats.isDirectory()) tree(dir, name, out);
   }
   return out;
 }
@@ -84,6 +86,41 @@ test("a folder comes back as it was, also when answers are lost", { skip: proces
   assert.deepEqual(tree(target), tree(source));
   assert.deepEqual(fs.readdirSync(dir).sort(), ["source", "target"]);
   fs.chmodSync(path.join(source, "empty"), 0o700);
+});
+
+interface Shared {
+  name: string;
+  here: [name: string, content: string][];
+  sent: [name: string, content: string][];
+  alike: [string, string];
+  together: Result;
+  apart: Result;
+}
+interface Result {
+  files: number;
+  skipped: string[];
+  holds: Record<string, string>;
+}
+
+// The cases of contract.json that all SDKs share. The disk under the test says which result is right.
+test("names that meet on this disk leave the first and name the others", { skip: process.platform === "win32" }, async (t) => {
+  clock(t);
+  const { folders } = JSON.parse(fs.readFileSync(new URL("./contract.json", import.meta.url), "utf8")) as { folders: Shared[] };
+  assert(folders.length);
+  for (const { name, here, sent, alike, together, apart } of folders) {
+    const probe = scratch(t), target = scratch(t);
+    fs.writeFileSync(path.join(probe, alike[0]), "");
+    const want = fs.lstatSync(path.join(probe, alike[1]), { throwIfNoEntry: false }) ? together : apart;
+    for (const [name, content] of here) fs.writeFileSync(path.join(target, name), content);
+    const items = sent.map(([name, content]): Item => content === "/" ? ["folder", name] : content.startsWith("-> ") ? ["link", name, content.slice(3)] : ["file", name, content]);
+    const box = await holding(stream([["folder", "."], ...items]), items.filter(([kind]) => kind !== "folder").length);
+    assert.deepEqual(await box.download("app", target), { files: want.files, skipped: want.skipped, changed: [] }, name);
+    for (const [below, content] of Object.entries(want.holds)) {
+      const at = path.join(target, below), stats = fs.lstatSync(at);
+      assert.equal(stats.isSymbolicLink() ? "-> " + fs.readlinkSync(at) : stats.isDirectory() ? "/" : fs.readFileSync(at, "utf8"), content, `${name}: ${below}`);
+    }
+    assert.equal(Object.keys(tree(target)).length, Object.keys(want.holds).length, name);
+  }
 });
 
 test("nothing is written outside the target, whatever the stream and the links in it say", { skip: process.platform === "win32" }, async (t) => {

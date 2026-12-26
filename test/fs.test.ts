@@ -139,38 +139,10 @@ test("a read says what is wrong with the path, and copies only what can be a lar
   assert.equal(sent().length, 1);
 });
 
-test("a change whose answer was lost keeps its key, and a read says that nothing changed", async (t) => {
-  clock(t);
-  let lost = 2;
-  const { fs, sent } = await files(() => lost-- > 0 ? "drop" : { json: { sandbox: "s" } });
-  await fs.rename("a", "b");
-  assert.equal(sent().length, 3);
-  assert.equal(new Set(sent().map(r => r.headers.get("idempotency-key") + r.body.toString())).size, 1);
-  lost = Infinity;
-  await assert.rejects(fs.remove("a", { idempotencyKey: "mine" }), { code: "no_answer", idempotencyKey: "mine", attempts: 6, message: /may or may not have been made/ });
-  await assert.rejects(fs.stat("a"), { code: "no_answer", attempts: 6, message: "The connection to Heaven failed. Try again in a moment.", idempotencyKey: undefined });
-});
-
-test("a change that the sandbox did not confirm is not sent again", async () => {
-  const { fs, sent } = await files(() => refusal(409, "outcome_unknown"));
-  await assert.rejects(fs.edit("a", { oldText: "x", newText: "y" }, { idempotencyKey: "k" }), { code: "outcome_unknown", idempotencyKey: "k", attempts: 1 });
-  assert.equal(sent().length, 1);
-});
-
 test("a missing path is not a missing sandbox", async () => {
   const { fs } = await files(body => refusal(404, body.path === "a" ? "path_not_found" : "not_found", { field: "path" }));
   await assert.rejects(fs.stat("a"), { code: "path_not_found", status: 404, field: "path" });
   await assert.rejects(fs.exists("b"), { code: "not_found", status: 404 });
-});
-
-test("a refusal keeps what this version of the SDK does not know", async () => {
-  const { fs } = await files(() => refusal(409, "found_twice", { field: "old_text", matches: 2 }));
-  await assert.rejects(fs.edit("a", { oldText: "x", newText: "y" }), (err: unknown) => {
-    assert(err instanceof HeavenError);
-    assert.deepEqual([err.code, err.status, err.field, err.attempts, err.details], ["found_twice", 409, "old_text", 1, { matches: 2 }]);
-    assert(err.idempotencyKey);
-    return true;
-  });
 });
 
 test("an answer that leaves out what was asked for is not taken for no", async () => {

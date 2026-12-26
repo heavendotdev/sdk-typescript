@@ -1,7 +1,7 @@
 {
   "name": "@heavendotdev/sdk",
-  "version": "0.13.1",
-  "description": "Fast, reliable, and cheap sandboxes for coding agents.",
+  "version": "0.13.2",
+  "description": "Fast, cheap, and reliable sandboxes for coding agents.",
   "keywords": ["heaven", "sandbox", "coding-agents", "linux", "typescript"],
   "license": "Apache-2.0",
   "type": "module",

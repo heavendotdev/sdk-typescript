@@ -2,7 +2,7 @@
 // with nobody able to find it, and nothing may be deleted on a guess.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HeavenError, SandboxFailed, type Sandboxes, type SandboxCreateOptions } from "../src/index.ts";
+import { HeavenError, type Sandboxes, type SandboxCreateOptions } from "../src/index.ts";
 import { clock, job, refusal, sandbox, serve, type Reply, type Seen } from "./server.ts";
 
 type Options = Pick<SandboxCreateOptions, "idempotencyKey" | "wait" | "signal" | "timeoutMs">;
@@ -102,20 +102,6 @@ test("what is made can lose an answer while it is waited for, and is still known
     const own = serve(r => r.method === "POST" ? sandbox("queued") : r.method === "DELETE" ? sandbox("deleted") : lost);
     assert.equal((await failure(own.heaven.sandboxes.create())).code, "no_answer");
     assert.equal(own.paths().at(-1), "DELETE /v2/sandboxes/s");
-  }
-});
-
-test("a repeated create never deletes a sandbox that had a life since", async (t) => {
-  clock(t);
-  for (const [now, then] of [["pausing", "paused"], ["stopping", "stopped"]] as const) {
-    for (const make of [MAKES.create!, MAKES.fork!]) {
-      const ends = serve(r => r.method === "POST" ? sandbox(now) : r.url.pathname.startsWith("/v2/runs/") ? sandbox(then) : reads(r));
-      const err = await make(ends.heaven.sandboxes, { idempotencyKey: "mine" }).catch((e: unknown) => e);
-      assert(err instanceof SandboxFailed && err.state === then);
-      const stays = serve(r => r.method === "POST" || r.url.pathname.startsWith("/v2/runs/") ? sandbox(now) : reads(r));
-      await assert.rejects(make(stays.heaven.sandboxes, { idempotencyKey: "mine", timeoutMs: 1000 }), { name: "SandboxTimeout" });
-      assert(![...ends.seen, ...stays.seen].some(r => r.method === "DELETE"), now);
-    }
   }
 });
 

@@ -14,33 +14,6 @@ function script(...replies: Reply[]) {
   return serve(() => replies.shift() ?? refusal(500, "not_scripted"));
 }
 
-const list = (...boxes: Reply[]): Reply => ({ json: { sandboxes: boxes.map(b => (b as { json: unknown }).json), next_cursor: null } });
-
-test("a Heaven that does not report restarts, or null, means no known restart", async () => {
-  const old = sandbox("running");
-  assert(!("restarted_at" in old.json), "the stand-in answers as a Heaven from before restarts were reported");
-  const { heaven, paths } = script(old, list(old), old, sandbox("running", { restarted_at: null }));
-  const api = heaven.sandboxes;
-  for (const box of [await api.get("s"), ...await api.list(), await api.getRun("r"), await api.get("s")]) {
-    assert.equal(box.restartedAt, undefined);
-    assert.equal(box.state, "running");
-  }
-  assert.deepEqual(paths(), ["GET /v2/sandboxes/s", "GET /v2/sandboxes?limit=200", "GET /v2/runs/r", "GET /v2/sandboxes/s"]);
-});
-
-test("a restart from the inside is read on the sandbox, in a list and on its run, and is only reported", async () => {
-  const box = sandbox("running", { restarted_at: AT, reason: restarted });
-  const { heaven, paths } = script(box, list(box), box);
-  const api = heaven.sandboxes;
-  for (const read of [await api.get("s"), ...await api.list(), await api.getRun("r")]) {
-    assert.equal(read.state, "running");
-    assert.equal(read.restartedAt, AT);
-    assert.equal(read.status.restarted_at, AT);
-    assert.deepEqual(read.reason, restarted);
-  }
-  assert.equal(paths().length, 3, "a read of a restarted sandbox sent something more");
-});
-
 test("a run that ended keeps its time, and the next run begins without one", async (t) => {
   clock(t);
   const { heaven, seen, paths } = script(

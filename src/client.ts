@@ -3,7 +3,7 @@ import { HeavenError, type ErrorDetails } from "./errors.ts";
 import { projectLogin } from "./login.ts";
 import { Sandboxes } from "./sandboxes.ts";
 
-export const VERSION = "0.13.1";
+export const VERSION = "0.13.2";
 
 export type Fields = Record<string, unknown>;
 

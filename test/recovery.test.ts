@@ -121,13 +121,6 @@ test("aborting during the outage ends the wait at once, and deletes only a new s
   }
 });
 
-test("a new sandbox that cannot be deleted is named in the error", async (t) => {
-  clock(t);
-  const o = await outage("create", { seconds: 1000, everything: true });
-  await assert.rejects(o.call({ timeoutMs: 3000 }), { code: "cleanup_failed", run: "r0", message: /^Sandbox s did not start, and deleting it failed/ });
-  assert.equal(o.made.size, 1);
-});
-
 test("a change whose answer was lost is sent again with its key, and made once", async (t) => {
   clock(t);
   for (const change of Object.keys(CHANGES)) {

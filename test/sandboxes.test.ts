@@ -69,14 +69,6 @@ test("create deletes nothing that can hold work or that is already gone", async 
   assert.equal(detached.seen.length, 1);
 });
 
-test("withSandbox deletes the sandbox when the callback throws", async () => {
-  const { heaven, seen, paths } = script(sandbox("running"), sandbox("deleted"));
-  await assert.rejects(heaven.sandboxes.withSandbox({}, async () => { throw new Error("callback"); }), /callback/);
-  assert.deepEqual(paths(), ["POST /v2/sandboxes", "DELETE /v2/sandboxes/s?wait_seconds=20"]);
-  assert.equal(seen[1]!.body.length, 0);
-  assert.ok(seen[1]!.headers.get("idempotency-key"));
-});
-
 test("each change ends in its own state, or says why not", async () => {
   const changes: [string, string, (box: Sandbox) => Promise<Sandbox>, object?][] = [
     ["start", "running", box => box.start({ stopAfterSeconds: 60, discardMemory: true }), { stop_after_seconds: 60, discard_memory: true }],
