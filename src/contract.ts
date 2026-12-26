@@ -65,6 +65,21 @@ export const PROBLEM_CODES = {
 } as const;
 export type ProblemCode = keyof typeof PROBLEM_CODES;
 
+/** The variables that coding agents set for the programs they run, and the agents' names. */
+export const AGENTS = [
+  ["CLAUDECODE", "claude-code"],
+  ["CODEX_THREAD_ID", "codex"],
+  ["CODEX_SESSION_ID", "codex"],
+  ["CODEX_SANDBOX", "codex"],
+  ["CURSOR_AGENT", "cursor"],
+  ["GEMINI_CLI", "gemini-cli"],
+  ["COPILOT_AGENT_SESSION_ID", "copilot"],
+  ["OPENCODE", "opencode"],
+  ["OPENCODE_SESSION_ID", "opencode"],
+  ["CLINE_ACTIVE", "cline"],
+  ["GOOSE_TERMINAL", "goose"],
+] as const;
+
 /** A documented value, or one that a newer Heaven has. */
 export type Open<T extends string> = T | (string & {});
 
@@ -341,6 +356,7 @@ export function resumeRequest(sandbox: string, fields: ResumeFields = {}): Reque
 
 export interface UpdateFields {
   idleTimeoutSeconds?: number | undefined;
+  labels?: Record<string, string> | undefined;
   stopAfterSeconds?: number | undefined;
 }
 
@@ -349,7 +365,7 @@ export function updateRequest(sandbox: string, fields: UpdateFields = {}): Reque
   return {
     operation: "update", method: "PATCH", path: `/v2/sandboxes/${id(sandbox, "sandbox")}`,
     query: {},
-    body: given({ idle_timeout_seconds: fields.idleTimeoutSeconds, stop_after_seconds: fields.stopAfterSeconds }),
+    body: given({ idle_timeout_seconds: fields.idleTimeoutSeconds, labels: fields.labels, stop_after_seconds: fields.stopAfterSeconds }),
     raw: false,
     idempotency: "key",
   };

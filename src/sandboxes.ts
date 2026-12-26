@@ -36,6 +36,12 @@ export interface SandboxTimers {
   stopAfterSeconds?: number;
 }
 
+/** What {@link Sandbox.update} changes. What you leave out stays as it is. */
+export interface SandboxUpdate extends SandboxTimers {
+  /** The labels to change. A value sets that label and `""` removes it. The other labels stay. */
+  labels?: Record<string, string>;
+}
+
 /** Options of a change that starts a sandbox. */
 export interface SandboxStartOptions extends SandboxOptions, SandboxTimers {
   /**
@@ -860,10 +866,10 @@ export class Sandbox {
   }
 
   /**
-   * Change when this sandbox pauses or stops by itself, at any time. What you
-   * leave out stays as it is. 0 turns that one off.
+   * Change this sandbox's labels, or when it pauses or stops by itself, at any
+   * time. What you leave out stays as it is. A time of 0 turns that one off.
    */
-  async update(settings: SandboxTimers, options: ChangeOptions = {}): Promise<Sandbox> {
+  async update(settings: SandboxUpdate, options: ChangeOptions = {}): Promise<Sandbox> {
     return changed(this.#client, contract.updateRequest(this.id, settings), options);
   }
 

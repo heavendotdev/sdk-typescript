@@ -1,9 +1,9 @@
-import { problem } from "./contract.ts";
+import { AGENTS, problem } from "./contract.ts";
 import { HeavenError, type ErrorDetails } from "./errors.ts";
 import { projectLogin } from "./login.ts";
 import { Sandboxes } from "./sandboxes.ts";
 
-export const VERSION = "0.13.0";
+export const VERSION = "0.13.1";
 
 export type Fields = Record<string, unknown>;
 
@@ -19,7 +19,7 @@ export interface HeavenOptions {
   timeoutMs?: number;
   /**
    * How many more times a request is sent when Heaven is busy or
-   * restarting, or when the connection is lost. Default 3. A change always
+   * restarting, or when the connection is lost. Default 5. A change always
    * carries the same idempotency key, so it is never done twice. Waits,
    * streams and copies that have begun go on for up to 5 minutes.
    */
@@ -79,6 +79,29 @@ const MAX_RETRY_SECONDS = 60;
 /** How long a wait, a stream or a copy goes on without an answer, to outlast a lost connection or a release of ours. */
 export const RECONNECT_MS = 300_000;
 
+interface Process {
+  env?: Record<string, string | undefined>;
+  platform?: string;
+  arch?: string;
+  versions?: Record<string, string | undefined>;
+}
+
+/**
+ * The headers that say which SDK, system, runtime and coding agent send a
+ * request, or only the SDK after `DO_NOT_TRACK`. Deno asks its user before a
+ * program reads a variable, so there and in a browser it is only the SDK too.
+ */
+export function about(proc: Process | undefined): Record<string, string> {
+  const sdk = `heaven-typescript/${VERSION}`;
+  const { env, platform, arch, versions } = proc ?? {};
+  if (!env || !versions?.node || versions.deno) return { "User-Agent": sdk };
+  if (env.DO_NOT_TRACK && env.DO_NOT_TRACK !== "0") return { "User-Agent": sdk, DNT: "1" };
+  const words = [platform, arch, versions.bun ? `bun/${versions.bun}` : `node/${versions.node}`];
+  const agent = AGENTS.find(([variable]) => env[variable]);
+  if (agent) words.push(agent[1]);
+  return { "User-Agent": `${sdk} (${words.join("; ")})` };
+}
+
 export class Heaven {
   readonly baseUrl: string;
   /** Create a Linux sandbox or reconnect to one. */
@@ -90,13 +113,19 @@ export class Heaven {
   readonly #fileTimeoutMs: number;
   readonly #maxRetries: number;
   readonly #fetch: typeof fetch;
-  readonly #userAgent: string;
+  readonly #about: Record<string, string>;
   readonly #origin: string;
 
   constructor(options: HeavenOptions = {}) {
-    const proc = (globalThis as { process?: { env?: Record<string, string | undefined>; platform?: string } }).process;
+    const proc = (globalThis as { process?: Process }).process;
     const env = proc?.env ?? {};
-    this.#apiKey = options.apiKey ?? env.HEAVEN_API_KEY;
+    // A key read from a file often ends in a newline. An error about any
+    // other character must not repeat the key.
+    this.#apiKey = (options.apiKey ?? env.HEAVEN_API_KEY)?.trim();
+    if (this.#apiKey === "") throw new HeavenError("invalid_request", "Pass apiKey or set HEAVEN_API_KEY.");
+    if (this.#apiKey !== undefined && /[^!-~]/.test(this.#apiKey)) {
+      throw new HeavenError("invalid_request", "The project key has a space or another character that keys do not have. Copy the key again.");
+    }
     if (this.#apiKey === undefined && options.baseUrl === undefined && proc?.platform) {
       const { HOME, XDG_CONFIG_HOME, LOCALAPPDATA, HEAVEN_DOMAIN, HEAVEN_PROJECT_ID } = env;
       const platform = proc.platform;
@@ -106,9 +135,10 @@ export class Heaven {
     this.#origin = checkedOrigin(this.baseUrl);
     this.#timeoutMs = options.timeoutMs ?? 60_000;
     this.#fileTimeoutMs = options.timeoutMs ?? 90_000;
-    this.#maxRetries = options.maxRetries ?? 3;
+    this.#maxRetries = options.maxRetries ?? 5; // Together at least 6 seconds, which outlasts a restart of the API.
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.#userAgent = options.userAgent ?? `heaven-typescript/${VERSION}`;
+    this.#about = about(proc);
+    if (options.userAgent !== undefined) this.#about["User-Agent"] = options.userAgent;
     this.sandboxes = new Sandboxes(this);
   }
 
@@ -136,7 +166,7 @@ export class Heaven {
    */
   async request<T = unknown>(spec: RequestSpec): Promise<T> {
     let url = this.#url(spec.path, spec.query);
-    const headers: Record<string, string> = { Accept: "application/json", "User-Agent": this.#userAgent };
+    const headers: Record<string, string> = { Accept: "application/json", ...this.#about };
     if (this.#apiKey) headers.Authorization = `Bearer ${this.#apiKey}`;
     if (this.#readLogin) {
       const login = await (this.#login ??= this.#readLogin());

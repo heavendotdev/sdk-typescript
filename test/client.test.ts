@@ -1,7 +1,8 @@
 // What the SDK sends again, and what it does not.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HeavenError } from "../src/index.ts";
+import { about } from "../src/client.ts";
+import { HeavenError, VERSION } from "../src/index.ts";
 import { clock, refusal, sandbox, serve, type Reply } from "./server.ts";
 
 const passing: Record<string, [Reply, number]> = {
@@ -15,18 +16,18 @@ const passing: Record<string, [Reply, number]> = {
 };
 
 for (const [name, [reply, wait]] of Object.entries(passing)) {
-  test(`${name} is sent again up to three times with the same key`, async (t) => {
+  test(`${name} is sent again up to five times with the same key`, async (t) => {
     const tick = clock(t);
-    let failures = 3;
+    let failures = 5;
     const { heaven, seen } = serve((_, n) => {
       if (reply === "hang") queueMicrotask(() => tick(60_000));
       return n <= failures ? reply : sandbox("running");
     });
     assert.equal((await heaven.sandboxes.create({ name: "web" })).state, "running");
-    assert.equal(seen.length, 4);
+    assert.equal(seen.length, 6);
     assert.equal(new Set(seen.map(r => r.headers.get("idempotency-key"))).size, 1);
-    assert.deepEqual(seen.map(r => r.json), Array(4).fill({ name: "web" }));
-    [500, 1000, 2000].forEach((step, i) => {
+    assert.deepEqual(seen.map(r => r.json), Array(6).fill({ name: "web" }));
+    [500, 1000, 2000, 4000, 5000].forEach((step, i) => {
       const waited = seen[i + 1]!.at - seen[i]!.at - wait;
       assert(waited >= step / 2 - 1 && waited <= step * 1.5 + 1, `wait ${i + 1} was ${waited} ms`);
     });
@@ -38,7 +39,7 @@ for (const [name, [reply, wait]] of Object.entries(passing)) {
       assert.equal(err.idempotencyKey, "mine");
       return true;
     });
-    assert.equal(seen.length, 4);
+    assert.equal(seen.length, 6);
   });
 }
 
@@ -76,4 +77,29 @@ test("the key goes only to Heaven's own address", async () => {
   await heaven.request({ method: "POST", path: "/v2/sandboxes", body: {} });
   assert.equal(seen[0]!.headers.get("authorization"), "Bearer project-key");
   assert.ok(seen[0]!.headers.get("idempotency-key"));
+});
+
+test("a request says which system, runtime and agent sent it", async () => {
+  const { heaven, seen } = serve(() => ({ json: {} }));
+  await heaven.request({ method: "GET", path: "/v2/sandboxes" });
+  assert.equal(seen[0]!.headers.get("user-agent"), about(process)["User-Agent"]);
+  const node = { platform: "linux", arch: "x64", versions: { node: "22.12.0" } };
+  const sdk = `heaven-typescript/${VERSION}`;
+  for (const [proc, want] of [
+    [{ ...node, env: { CLAUDECODE: "1", CURSOR_AGENT: "private" } }, { "User-Agent": `${sdk} (linux; x64; node/22.12.0; claude-code)` }],
+    [{ ...node, env: { DO_NOT_TRACK: "0" }, versions: { node: "22.12.0", bun: "1.1.2" } }, { "User-Agent": `${sdk} (linux; x64; bun/1.1.2)` }],
+    [{ ...node, env: { CLAUDECODE: "1", DO_NOT_TRACK: "1" } }, { "User-Agent": sdk, DNT: "1" }],
+    [{ ...node, env: { CLAUDECODE: "1" }, versions: { node: "22.12.0", deno: "2.1.0" } }, { "User-Agent": sdk }],
+    [undefined, { "User-Agent": sdk }],
+  ] as const) {
+    assert.deepEqual(about(proc), want);
+  }
+});
+
+test("a key read from a file works, and a broken or empty one is refused without repeating it", async () => {
+  const { heaven, seen } = serve(() => ({ json: {} }), { apiKey: "project-key\n" });
+  await heaven.request({ method: "GET", path: "/v2/sandboxes" });
+  assert.equal(seen[0]!.headers.get("authorization"), "Bearer project-key");
+  assert.throws(() => serve(() => ({ json: {} }), { apiKey: "hvn\nsecret" }), (e: Error) => e instanceof HeavenError && !e.message.includes("secret"));
+  assert.throws(() => serve(() => ({ json: {} }), { apiKey: "" }), { message: "Pass apiKey or set HEAVEN_API_KEY." });
 });

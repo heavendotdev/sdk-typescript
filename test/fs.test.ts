@@ -147,8 +147,8 @@ test("a change whose answer was lost keeps its key, and a read says that nothing
   assert.equal(sent().length, 3);
   assert.equal(new Set(sent().map(r => r.headers.get("idempotency-key") + r.body.toString())).size, 1);
   lost = Infinity;
-  await assert.rejects(fs.remove("a", { idempotencyKey: "mine" }), { code: "no_answer", idempotencyKey: "mine", attempts: 4, message: /may or may not have been made/ });
-  await assert.rejects(fs.stat("a"), { code: "no_answer", attempts: 4, message: "The connection to Heaven failed. Try again in a moment.", idempotencyKey: undefined });
+  await assert.rejects(fs.remove("a", { idempotencyKey: "mine" }), { code: "no_answer", idempotencyKey: "mine", attempts: 6, message: /may or may not have been made/ });
+  await assert.rejects(fs.stat("a"), { code: "no_answer", attempts: 6, message: "The connection to Heaven failed. Try again in a moment.", idempotencyKey: undefined });
 });
 
 test("a change that the sandbox did not confirm is not sent again", async () => {

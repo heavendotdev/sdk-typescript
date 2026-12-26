@@ -38,6 +38,8 @@ interface Node {
 const CHUNK = 512 * 1024;
 /** How many chunks are on their way at once. */
 const AT_ONCE = 4;
+/** How far past the first gap the sandbox takes a chunk of an upload. It refuses one further on until the late one is there. */
+const AHEAD = 16 * CHUNK;
 /** Files up to this size are read before they are sent, so one that changes meanwhile is read again. */
 const SMALL_FILE = 1024 * 1024;
 const BLOCK = 512;
@@ -623,18 +625,19 @@ async function send(system: Node, copy: Copy, tar: AsyncIterable<Uint8Array>, re
     const hash = system.crypto.createHash("sha256");
     const gzip = system.zlib.createGzip({ level: 1 });
     system.stream.pipeline(system.stream.Readable.from(tar), gzip, () => {});
-    const sending = new Set<Promise<void>>();
+    const sending = new Map<number, Promise<void>>(); // by offset, oldest first
     let failed: { err: unknown } | undefined;
     let offset = 0;
     for await (const chunk of chunks(gzip)) {
       hash.update(chunk);
-      while (sending.size >= AT_ONCE && !failed) await Promise.race(sending);
+      const waits = () => sending.size >= AT_ONCE || offset - (sending.keys().next().value ?? offset) > AHEAD;
+      while (waits() && !failed) await Promise.race(sending.values());
       if (failed) break;
-      const sent: Promise<void> = copy.send(offset, chunk).catch((err: unknown) => { failed ??= { err }; }).finally(() => sending.delete(sent));
-      sending.add(sent);
+      const at = offset;
+      sending.set(at, copy.send(at, chunk).catch((err: unknown) => { failed ??= { err }; }).finally(() => sending.delete(at)));
       offset += chunk.length;
     }
-    if (!failed) await Promise.all(sending);
+    if (!failed) await Promise.all(sending.values());
     if (failed) throw failed.err;
     const { files = 0 } = await copy.commit(hash.digest("hex"));
     if (files !== report.files) throw refuse("The copy", `is not complete: the sandbox wrote ${files} of ${report.files} files`);

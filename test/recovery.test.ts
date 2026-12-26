@@ -131,13 +131,13 @@ test("a new sandbox that cannot be deleted is named in the error", async (t) => 
 test("a change whose answer was lost is sent again with its key, and made once", async (t) => {
   clock(t);
   for (const change of Object.keys(CHANGES)) {
-    const o = await outage(change, { reply: "drop", everything: true });
+    const o = await outage(change, { reply: "drop", seconds: 30, everything: true });
     o.away();
     const err = await o.call().catch((e: unknown) => e);
     assert(err instanceof HeavenError && err.code === "no_answer", change);
     const key = err.idempotencyKey!;
     assert.match(err.message, new RegExp(`Send it again with idempotency key ${key}`));
-    await new Promise(resolve => setTimeout(resolve, 10_000));
+    await new Promise(resolve => setTimeout(resolve, 30_000));
     const result = await o.call({ idempotencyKey: key });
     assert.deepEqual([result.state, result.run], ["running", "r0"]);
     assert.deepEqual(new Set(o.seen.filter(r => r.method === "POST").map(r => r.headers.get("idempotency-key"))), new Set([key]));

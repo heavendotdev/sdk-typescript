@@ -69,7 +69,7 @@ test("a change that Heaven answers with 503 to the end may have been made", asyn
   for (const [name, call] of Object.entries(CHANGES)) {
     for (const key of ["mine", undefined]) {
       const options = key ? { idempotencyKey: key } : {};
-      doubtful(name, await failed(box => call(box, options), [unavailable]), { code: "unavailable", status: 503, attempts: 4 }, key);
+      doubtful(name, await failed(box => call(box, options), [unavailable]), { code: "unavailable", status: 503, attempts: 6 }, key);
     }
     // Also when it is not worth another try, or none is allowed.
     doubtful(name, await failed(box => call(box, {}), [unavailable], { maxRetries: 0 }), { code: "unavailable", status: 503, attempts: 1 });
@@ -87,7 +87,7 @@ test("a later refusal keeps its own code, and does not settle an earlier answer 
   for (const [name, call] of Object.entries(CHANGES)) {
     for (const first of Object.values(lost)) {
       const key = { idempotencyKey: "mine" };
-      doubtful(name, await failed(box => call(box, key), [first, crowded]), { code: "too_many_requests", status: 429, attempts: 4 }, "mine");
+      doubtful(name, await failed(box => call(box, key), [first, crowded]), { code: "too_many_requests", status: 429, attempts: 6 }, "mine");
       doubtful(name, await failed(box => call(box, key), [first, refusal(409, "wrong_state", { state: "paused" })]), { code: "wrong_state", status: 409, attempts: 2 }, "mine");
       doubtful(name, await failed(box => call(box, key), [crowded, first, crowded, refusal(402, "insufficient_credit")]), { code: "insufficient_credit", status: 402, attempts: 4 }, "mine");
     }
@@ -99,7 +99,7 @@ test("a later refusal keeps its own code, and does not settle an earlier answer 
 test("a change that Heaven only refused was not made", async (t) => {
   clock(t);
   for (const [name, call] of Object.entries(CHANGES)) {
-    for (const [answer, attempts] of [[crowded, 4], [refusal(409, "sandbox_busy", { retry_after_seconds: 1 }), 4], [refusal(409, "changed"), 1], [refusal(403, "permission_missing"), 1], [refusal(429, "too_many_sandboxes"), 1]] as const) {
+    for (const [answer, attempts] of [[crowded, 6], [refusal(409, "sandbox_busy", { retry_after_seconds: 1 }), 6], [refusal(409, "changed"), 1], [refusal(403, "permission_missing"), 1], [refusal(429, "too_many_sandboxes"), 1]] as const) {
       const { err, sent } = await failed(box => call(box, { idempotencyKey: "mine" }), [answer]);
       assert.deepEqual([err.outcomeUnknown, err.job, err.idempotencyKey, err.attempts, sent.length], [undefined, undefined, "mine", attempts, attempts], name);
     }
@@ -179,10 +179,10 @@ test("a command whose start is in doubt is found by the ID in the error, or by s
 test("a snapshot that was in doubt stays so while its save is copied", async (t) => {
   clock(t);
   const uploading = refusal(409, "snapshot_uploading", { retry_after_seconds: 1 });
-  const rounds = [...Array(4).fill(uploading), refusal(409, "snapshot_unavailable")];
+  const rounds = [...Array(6).fill(uploading), refusal(409, "snapshot_unavailable")];
   const doubt = await failed(box => box.snapshot("base", { idempotencyKey: "mine" }), ["drop", ...rounds]);
   // The lost answer was in the first round, and the refusal is in the second.
-  assert.deepEqual([doubt.err.code, doubt.err.attempts, doubt.sent.length, doubt.err.outcomeUnknown], ["snapshot_unavailable", 2, 6, true]);
+  assert.deepEqual([doubt.err.code, doubt.err.attempts, doubt.sent.length, doubt.err.outcomeUnknown], ["snapshot_unavailable", 2, 8, true]);
   assert.deepEqual([...doubt.keys], ["mine"]);
   const clear = await failed(box => box.snapshot("base"), rounds);
   assert.deepEqual([clear.err.code, clear.err.outcomeUnknown], ["snapshot_unavailable", undefined]);

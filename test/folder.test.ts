@@ -177,6 +177,36 @@ test("a file of more than 1 MiB goes both ways as a copy, also when answers are 
   assert.equal(new TextDecoder().decode(await fs.read("a")), "é".repeat(512 * 1024 + 1));
 });
 
+test("no chunk goes further past a late one than the sandbox takes it", async (t) => {
+  const WINDOW = 16 * CHUNK, arrived = new Map<number, Buffer>();
+  let size = 0, farthest = 0, full = () => {};
+  const waiting = new Promise<void>(resolve => { full = resolve; });
+  const { heaven } = serve(async r => {
+    if (r.method === "GET") return sandbox("running");
+    const { step, offset = 0, digest } = r.json.transfer;
+    const data = Buffer.from(r.json.data ?? "", "base64"), end = offset + data.length;
+    if (step === "chunk") {
+      if (offset === 0) {
+        await waiting;
+        await new Promise(resolve => setTimeout(resolve, 300)); // for one more to come, if any does
+      }
+      farthest = Math.max(farthest, offset - size);
+      if (offset === WINDOW) full();
+      if (offset > size + WINDOW) return refusal(409, "file_refused");
+      arrived.set(offset, data);
+      while (arrived.has(size)) size += arrived.get(size)!.length;
+    }
+    const whole = () => Buffer.concat([...arrived].sort(([a], [b]) => a - b).map(([, part]) => part));
+    if (step === "commit" && digest !== createHash("sha256").update(whole()).digest("hex")) return refusal(409, "file_refused");
+    return { json: { run: "r", size: end, offset: end, growing: step === "chunk", files: 1 } };
+  });
+  const local = path.join(scratch(t), "big");
+  fs.writeFileSync(local, noise(40 * CHUNK));
+  const box = await heaven.sandboxes.get("s");
+  await box.fs.copyFromLocal(local, "a");
+  assert.equal(farthest, WINDOW);
+});
+
 test("a large write that failed is dropped, says whether it can have been made and is not tried in another way", async (t) => {
   clock(t);
   const data = noise(2 * 1024 * 1024);
