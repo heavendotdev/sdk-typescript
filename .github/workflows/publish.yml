@@ -29,11 +29,22 @@ jobs:
           if [ "$(npm view "@heavendotdev/sdk@$version" version 2>/dev/null)" = "$version" ]; then
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
+      # Moving a tag with trusted publishing needs npm 11.21.
+      - run: npm install -g npm@11
       - if: steps.version.outputs.published != 'true'
         run: |
-          npm install -g npm@11
           npm ci
-          npm publish
+          npm publish --tag next
+      # npm lists a version minutes before its file can be downloaded, so
+      # latest moves only once the file is there.
+      - name: Make it the latest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          curl -sSfo /dev/null --retry 90 --retry-delay 10 --retry-all-errors \
+            "https://registry.npmjs.org/@heavendotdev/sdk/-/sdk-$VERSION.tgz"
+          npm dist-tag add "@heavendotdev/sdk@$VERSION" latest
+          npm dist-tag rm @heavendotdev/sdk next || true
       - name: Tag
         env:
           VERSION: ${{ steps.version.outputs.version }}

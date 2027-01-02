@@ -32,7 +32,7 @@ const examples: { operations: { operation: string; answer: string; idempotency: 
   JSON.parse(readFileSync(new URL("./contract.json", import.meta.url), "utf8"));
 
 /** The SDK has no method for these. */
-const UNUSED = ["templates"];
+const UNUSED = ["templates", "feedback"];
 
 interface Use {
   api: Sandboxes;

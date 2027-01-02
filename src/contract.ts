@@ -33,6 +33,7 @@ export const PROBLEM_CODES = {
   not_found: 404,
   path_not_found: 404,
   method_not_allowed: 405,
+  request_incomplete: 408,
   name_taken: 409,
   idempotency_key_reused: 409,
   wrong_state: 409,
@@ -245,11 +246,16 @@ export function snapshotRequest(sandbox: string, fields: SnapshotFields): Reques
   };
 }
 
+export interface SnapshotsFields {
+  limit?: number | undefined;
+  cursor?: string | undefined;
+}
+
 /** GET /v2/snapshots */
-export function snapshotsRequest(): Request {
+export function snapshotsRequest(fields: SnapshotsFields = {}): Request {
   return {
     operation: "snapshots", method: "GET", path: "/v2/snapshots",
-    query: {},
+    query: given({ limit: fields.limit, cursor: fields.cursor }),
     raw: false,
     idempotency: "read",
   };
@@ -736,6 +742,23 @@ export function jobsRequest(sandbox: string, fields: JobsFields = {}): Request {
   };
 }
 
+export interface FeedbackFields {
+  message: string;
+  job?: string | undefined;
+  sandbox?: string | undefined;
+}
+
+/** POST /v2/feedback */
+export function feedbackRequest(fields: FeedbackFields): Request {
+  return {
+    operation: "feedback", method: "POST", path: "/v2/feedback",
+    query: {},
+    body: given({ message: fields.message, job: fields.job, sandbox: fields.sandbox }),
+    raw: false,
+    idempotency: "key",
+  };
+}
+
 export interface Cost {
   per_hour_micros: number;
   settled: boolean;
@@ -772,6 +795,11 @@ export interface FSPage {
 export interface FSStat {
   sandbox: string;
   entry: FSEntry;
+}
+
+export interface FeedbackResult {
+  created_at: string;
+  feedback: string;
 }
 
 export interface InputResult {
@@ -828,7 +856,7 @@ export interface PreviewList {
 }
 
 export interface Problem {
-  code: Open<"invalid_request" | "unauthenticated" | "insufficient_credit" | "spending_cap_reached" | "budget_reached" | "permission_missing" | "forbidden" | "not_found" | "path_not_found" | "method_not_allowed" | "name_taken" | "idempotency_key_reused" | "wrong_state" | "sandbox_busy" | "sandbox_outdated" | "snapshot_uploading" | "snapshot_unavailable" | "save_failed" | "memory_saved" | "memory_unusable" | "file_refused" | "path_exists" | "not_a_directory" | "directory_not_empty" | "text_not_found" | "text_not_unique" | "file_changed" | "outcome_unknown" | "size_unavailable" | "cannot_be_placed" | "domain_filter_unavailable" | "snapshot_lost" | "disk_lost" | "changed" | "too_large" | "too_many_requests" | "too_many_starts" | "too_many_sandboxes" | "unavailable">;
+  code: Open<"invalid_request" | "unauthenticated" | "insufficient_credit" | "spending_cap_reached" | "budget_reached" | "permission_missing" | "forbidden" | "not_found" | "path_not_found" | "method_not_allowed" | "request_incomplete" | "name_taken" | "idempotency_key_reused" | "wrong_state" | "sandbox_busy" | "sandbox_outdated" | "snapshot_uploading" | "snapshot_unavailable" | "save_failed" | "memory_saved" | "memory_unusable" | "file_refused" | "path_exists" | "not_a_directory" | "directory_not_empty" | "text_not_found" | "text_not_unique" | "file_changed" | "outcome_unknown" | "size_unavailable" | "cannot_be_placed" | "domain_filter_unavailable" | "snapshot_lost" | "disk_lost" | "changed" | "too_large" | "too_many_requests" | "too_many_starts" | "too_many_sandboxes" | "unavailable">;
   message: string;
   field?: string;
   idempotency_key?: string;
@@ -905,6 +933,7 @@ export interface Snapshot {
 }
 
 export interface SnapshotList {
+  next_cursor: string | null;
   snapshots: Snapshot[];
 }
 

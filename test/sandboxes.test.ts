@@ -284,6 +284,16 @@ test("list reads every page and passes the filters on", async () => {
   ]);
 });
 
+test("snapshots reads every page", async () => {
+  const [a, b] = ["a", "b"].map(snapshot => ({ snapshot, state: "ready" }));
+  // A Heaven from before pages has no next_cursor.
+  for (const last of [{ next_cursor: null }, {}]) {
+    const { heaven, seen } = script({ json: { snapshots: [a], next_cursor: "more" } }, { json: { snapshots: [b], ...last } });
+    assert.deepEqual(await heaven.sandboxes.snapshots(), [a, b]);
+    assert.deepEqual(seen.map(r => Object.fromEntries(r.url.searchParams)), [{}, { cursor: "more" }]);
+  }
+});
+
 test("a snapshot waits for the stop and for the copy of the save", async (t) => {
   clock(t);
   let uploads = 9;

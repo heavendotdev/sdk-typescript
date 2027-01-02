@@ -741,7 +741,11 @@ export class Sandboxes {
 
   /** List the project's snapshots. */
   async snapshots(options: CallOptions = {}): Promise<SandboxSnapshot[]> {
-    return (await read<{ snapshots: SandboxSnapshot[] }>(this.#client, contract.snapshotsRequest(), options.signal)).snapshots;
+    const all: SandboxSnapshot[] = [];
+    for await (const page of pages(cursor => read<{ snapshots: SandboxSnapshot[]; next_cursor?: string | null }>(this.#client, contract.snapshotsRequest({ cursor }), options.signal))) {
+      for (const snapshot of page.snapshots) all.push(snapshot);
+    }
+    return all;
   }
 
   /** Delete a snapshot. Sandboxes that started from it keep their disks. Its name cannot be used again. */
